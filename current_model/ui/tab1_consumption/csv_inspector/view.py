@@ -121,60 +121,14 @@ def _render_csv_header_preview_fragment(key_prefix: str, file_name: str, raw_csv
 
 
 @st.fragment
-def _render_optional_raw_inspection_fragment(
-    df_clean: pd.DataFrame,
-    file_name: str,
-    active_pwr_cols: List[str],
-    total_col: str,
-    kpis: Any,
-    grid_limit_kw: Optional[float],
-    key_prefix: str,
-    expander_label: str,
-    checkbox_key: str,
-) -> None:
-    """Lazy-loads raw sub-meter Plotly charts, 365-day baseline & table only when requested."""
-    with st.expander(expander_label, expanded=False):
-        load_raw_charts = st.checkbox(
-            "Load Raw Sub-Meter Curve, 365-Day Baseline & Data Table",
-            value=False,
-            key=checkbox_key,
-            help="Generates interactive 35,040-point inspection charts on demand without slowing down normal simulation runs.",
-        )
-        if not load_raw_charts:
-            return
-
-        fig = create_csv_inspector_figure(
-            df_clean=df_clean,
-            file_name=file_name,
-            selected_power_cols=active_pwr_cols,
-            total_col=total_col,
-            peak_kw=kpis.peak_kw,
-            grid_limit_kw=grid_limit_kw,
-        )
-        st.plotly_chart(
-            fig,
-            use_container_width=True,
-            config={"scrollZoom": False, "displayModeBar": "hover", "responsive": True},
-        )
-        _render_annual_calculation_profile_section(
-            df_clean=df_clean,
-            total_col=total_col,
-            kpis=kpis,
-            file_name=file_name,
-            key_prefix=key_prefix,
-        )
-        st.dataframe(df_clean, use_container_width=True, height=220)
-
-
-@st.fragment
-def _render_csv_submeter_and_preview_fragment(
+def _render_csv_preview_and_limit_fragment(
     key_prefix: str,
     file_name: str,
     df_clean: pd.DataFrame,
     kpis: Any,
     selected_power_cols: List[str],
 ) -> None:
-    """Isolates preview grid-limit toggles, sub-meter selection, and preview charts in a local fragment."""
+    """Isolates preview grid-limit toggles, visible Load Profile curve, and compact references in a fragment."""
     g_col1, g_col2 = st.columns([1, 1])
     with g_col1:
         enable_grid_limit = st.toggle(
@@ -196,173 +150,59 @@ def _render_csv_submeter_and_preview_fragment(
         else:
             grid_limit_kw = None
 
-    conf_key = f"{key_prefix}_profile_confirmed_{file_name}"
-    submeter_key = f"{key_prefix}_active_submeters_{file_name}"
+    plot_pwr_cols = [c for c in selected_power_cols if c in df_clean.columns and c != "Total_Demand_kW"]
+    if not plot_pwr_cols:
+        plot_pwr_cols = ["Total_Demand_kW"]
 
-    available_pwr_cols = [c for c in selected_power_cols if c in df_clean.columns and c != "Total_Demand_kW"]
-    if not available_pwr_cols:
-        available_pwr_cols = [
-            c for c in df_clean.columns
-            if c not in ("timestamp", "Total_Demand_kW") and pd.api.types.is_numeric_dtype(df_clean[c])
-        ]
+    st.subheader("4. Interactive Load Profile Curve Preview")
+    fig = create_csv_inspector_figure(
+        df_clean=df_clean,
+        file_name=file_name,
+        selected_power_cols=plot_pwr_cols,
+        total_col="Total_Demand_kW",
+        peak_kw=kpis.peak_kw,
+        grid_limit_kw=grid_limit_kw,
+    )
+    st.plotly_chart(
+        fig,
+        use_container_width=True,
+        config={"scrollZoom": False, "displayModeBar": "hover", "responsive": True},
+    )
 
-    if submeter_key not in st.session_state:
-        st.session_state[submeter_key] = list(available_pwr_cols)
+    if enable_grid_limit and grid_limit_kw:
+        series = df_clean["Total_Demand_kW"]
+        overload_diff = (series - grid_limit_kw).clip(lower=0.0)
+        overload_peak_kw = float(overload_diff.max())
+        overload_hours = float((series > grid_limit_kw).sum() * 0.25)
+        overload_kwh = float(overload_diff.sum() * 0.25)
+        has_violation = overload_peak_kw > 0.0
 
-    is_confirmed = bool(st.session_state.get(conf_key, False))
+        st.markdown("#### :material/warning: Grid Capacity Overload Analysis")
+        o_col1, o_col2, o_col3 = st.columns(3)
 
-    if is_confirmed:
-        active_pwr_cols = st.session_state.get(submeter_key, available_pwr_cols)
-        if active_pwr_cols and set(active_pwr_cols).issubset(df_clean.columns):
-            df_clean["Total_Demand_kW"] = df_clean[active_pwr_cols].sum(axis=1)
-            kpis = compute_load_profile_kpis(df_clean, power_col="Total_Demand_kW")
+        with o_col1:
+            status_style = "alert" if has_violation else "ok"
+            status_title = "Grid Overload Peak" if has_violation else "Grid Status"
+            val_str = f"+{overload_peak_kw:.1f} kW" if has_violation else "Within Limit"
+            render_kpi_card(status_title, val_str, f"Max Limit: {grid_limit_kw:.1f} kW", status=status_style)
 
-        with st.container(border=True):
-            conf_c1, conf_c2 = st.columns([3.4, 1.3])
-            with conf_c1:
-                m_desc = (
-                    f"{len(active_pwr_cols)} sub-meters ({', '.join(active_pwr_cols)})"
-                    if len(active_pwr_cols) > 1
-                    else f"Single Meter: {active_pwr_cols[0] if active_pwr_cols else 'Total Demand'}"
-                )
-                st.markdown(
-                    f"##### :material/check_circle: Active Consumption Profile Confirmed\n\n"
-                    f"**Dataset:** `{file_name}` | **Peak Demand:** `{kpis.peak_kw:,.1f} kW` | "
-                    f"**Total Energy:** `{kpis.total_kwh:,.0f} kWh` | **Average Power:** `{kpis.avg_kw:,.1f} kW`  \n"
-                    f":material/account_tree: **Included Sub-Meters in Total Demand:** {m_desc}"
-                )
-            with conf_c2:
-                st.write("")
-                if st.button(
-                    "Edit / Change Sub-Meters",
-                    icon=":material/edit:",
-                    type="secondary",
-                    use_container_width=True,
-                    key=f"{key_prefix}_btn_edit_profile_{file_name}",
-                ):
-                    st.session_state[conf_key] = False
-                    st.session_state["comb_profile_confirmed"] = False
-                    st.rerun(scope="fragment")
+        with o_col2:
+            render_kpi_card("Overload Duration", f"{overload_hours:.2f} hrs", f"{int(overload_hours * 4)} intervals (15-min)")
 
-        _render_optional_raw_inspection_fragment(
-            df_clean=df_clean,
-            file_name=file_name,
-            active_pwr_cols=active_pwr_cols,
-            total_col="Total_Demand_kW",
-            kpis=kpis,
-            grid_limit_kw=grid_limit_kw,
-            key_prefix=key_prefix,
-            expander_label=":material/visibility: Inspect Raw Sub-Meter Curve & 365-Day Baseline (Optional)",
-            checkbox_key=f"{key_prefix}_load_raw_charts_{file_name}",
-        )
-    else:
-        with st.container(border=True):
-            st.markdown("##### :material/account_tree: Sub-Meter Selection & Total Demand Confirmation")
-            st.caption(
-                "Verify the power streams detected in this dataset. You can include all sub-meters in the aggregated Total Demand, "
-                "or deselect specific sub-meters (e.g. EV chargers or test equipment) to exclude them from downstream simulation."
-            )
-            if len(available_pwr_cols) > 1:
-                chosen_submeters = st.multiselect(
-                    "Included Power / Sub-Meter Columns in Total Demand:",
-                    options=available_pwr_cols,
-                    default=st.session_state.get(submeter_key, available_pwr_cols),
-                    key=f"{key_prefix}_ms_submeters_{file_name}",
-                    help="Only checked sub-meters will be summed into the Total Demand curve used downstream.",
-                )
-                if not chosen_submeters:
-                    st.warning("Please select at least one sub-meter for the total demand calculation.")
-                    chosen_submeters = list(available_pwr_cols)
-            else:
-                chosen_submeters = list(available_pwr_cols)
-                st.info(f":material/bolt: Active Power Stream: **{available_pwr_cols[0] if available_pwr_cols else 'Total_Demand_kW'}**")
+        with o_col3:
+            render_kpi_card("Overload Energy", f"{overload_kwh:.1f} kWh", "Excess Energy over Limit")
 
-            if chosen_submeters and set(chosen_submeters).issubset(df_clean.columns):
-                df_clean["Total_Demand_kW"] = df_clean[chosen_submeters].sum(axis=1)
-                kpis = compute_load_profile_kpis(df_clean, power_col="Total_Demand_kW")
-                st.session_state[submeter_key] = chosen_submeters
+    _render_annual_calculation_profile_section(
+        df_clean=df_clean,
+        total_col="Total_Demand_kW",
+        kpis=kpis,
+        file_name=file_name,
+        key_prefix=key_prefix,
+    )
 
-            conf_row1, conf_row2 = st.columns([2.5, 1.3])
-            with conf_row1:
-                st.caption(
-                    f":material/info: Resulting Total Demand: **{kpis.peak_kw:,.1f} kW Peak** | "
-                    f"**{kpis.total_kwh:,.0f} kWh/yr** across {len(chosen_submeters)} selected stream(s)."
-                )
-            with conf_row2:
-                if st.button(
-                    "Confirm Total Demand for Simulation",
-                    icon=":material/check_circle:",
-                    type="primary",
-                    use_container_width=True,
-                    key=f"{key_prefix}_btn_confirm_{file_name}",
-                ):
-                    st.session_state[conf_key] = True
-                    st.session_state["comb_profile_confirmed"] = True
-                    st.session_state[submeter_key] = chosen_submeters
-
-                    p_col = "Total_Demand_kW"
-                    t_col = "timestamp" if "timestamp" in df_clean.columns else None
-                    try:
-                        import importlib
-                        mod = importlib.import_module("ui_sandbox.Currentsituation_sandbox.engine.consumption_pipeline")
-                        normalize_fn = getattr(mod, "normalize_load_profile_2025", None)
-                        if normalize_fn:
-                            load_2025, _ = normalize_fn(raw_df=df_clean, power_col=p_col, time_col=t_col)
-                            st.session_state["active_load_series_2025"] = load_2025
-                            st.session_state["comb_active_load_series"] = load_2025
-                    except Exception:
-                        pass
-                    st.rerun(scope="app")
-
-        st.subheader("4. Interactive Load Profile Curve Preview")
-        fig = create_csv_inspector_figure(
-            df_clean=df_clean,
-            file_name=file_name,
-            selected_power_cols=chosen_submeters,
-            total_col="Total_Demand_kW",
-            peak_kw=kpis.peak_kw,
-            grid_limit_kw=grid_limit_kw,
-        )
-        st.plotly_chart(
-            fig,
-            use_container_width=True,
-            config={"scrollZoom": False, "displayModeBar": "hover", "responsive": True},
-        )
-
-        if enable_grid_limit and grid_limit_kw:
-            series = df_clean["Total_Demand_kW"]
-            overload_diff = (series - grid_limit_kw).clip(lower=0.0)
-            overload_peak_kw = float(overload_diff.max())
-            overload_hours = float((series > grid_limit_kw).sum() * 0.25)
-            overload_kwh = float(overload_diff.sum() * 0.25)
-            has_violation = overload_peak_kw > 0.0
-
-            st.markdown("#### :material/warning: Grid Capacity Overload Analysis")
-            o_col1, o_col2, o_col3 = st.columns(3)
-
-            with o_col1:
-                status_style = "alert" if has_violation else "ok"
-                status_title = "Grid Overload Peak" if has_violation else "Grid Status"
-                val_str = f"+{overload_peak_kw:.1f} kW" if has_violation else "Within Limit"
-                render_kpi_card(status_title, val_str, f"Max Limit: {grid_limit_kw:.1f} kW", status=status_style)
-
-            with o_col2:
-                render_kpi_card("Overload Duration", f"{overload_hours:.2f} hrs", f"{int(overload_hours * 4)} intervals (15-min)")
-
-            with o_col3:
-                render_kpi_card("Overload Energy", f"{overload_kwh:.1f} kWh", "Excess Energy over Limit")
-
-        _render_annual_calculation_profile_section(
-            df_clean=df_clean,
-            total_col="Total_Demand_kW",
-            kpis=kpis,
-            file_name=file_name,
-            key_prefix=key_prefix,
-        )
-
-        with st.expander(":material/table_chart: Processed Raw Data Table Preview", expanded=False):
-            if st.checkbox("Display Full Data Table", value=False, key=f"{key_prefix}_show_tbl_{file_name}"):
-                st.dataframe(df_clean, use_container_width=True, height=220)
+    with st.expander(":material/table_chart: Processed Raw Data Table Preview", expanded=False):
+        if st.checkbox("Display Full Data Table", value=False, key=f"{key_prefix}_show_tbl_{file_name}"):
+            st.dataframe(df_clean, use_container_width=True, height=220)
 
 
 def render_csv_inspector(key_prefix: str = "csv_inspector") -> None:
@@ -430,6 +270,7 @@ def render_csv_inspector(key_prefix: str = "csv_inspector") -> None:
         fnames = ", ".join([f[0] for f in files_to_process])
         st.caption(f":material/check_circle: Active Dataset: **{fnames}** (Retained from active session)")
 
+    needs_app_rerun = False
     for file_name, raw_csv_text in files_to_process:
         st.caption(f"Active Dataset: **{file_name}**")
 
@@ -612,6 +453,8 @@ def render_csv_inspector(key_prefix: str = "csv_inspector") -> None:
                 if "project_container" in st.session_state and getattr(st.session_state["project_container"], "base_scenario", None):
                     st.session_state["project_container"].base_scenario.load_source_type = "csv"
                     st.session_state["project_container"].base_scenario.csv_filename = f"{file_name}{range_suffix}"
+                if submit_calc:
+                    needs_app_rerun = True
             except Exception as err:
                 st.error(f"Timestamp / Data Processing Error: {err}")
                 continue
@@ -695,13 +538,16 @@ def render_csv_inspector(key_prefix: str = "csv_inspector") -> None:
             with k4:
                 render_kpi_card("Data Points", f"{kpis.data_points_count:,}", f"Interval: {kpis.hours_per_step*60:.0f} min")
 
-            _render_csv_submeter_and_preview_fragment(
+            _render_csv_preview_and_limit_fragment(
                 key_prefix=key_prefix,
                 file_name=file_name,
                 df_clean=df_clean,
                 kpis=kpis,
                 selected_power_cols=selected_power_cols,
             )
+
+    if needs_app_rerun:
+        st.rerun()
 
 
 @st.fragment
@@ -713,7 +559,7 @@ def _render_restored_inspection_controls_fragment(
     selected_power_cols: List[str],
     key_prefix: str,
 ) -> None:
-    """Isolates restored grid-limit toggles and optional raw curve/table inspection inside a fragment."""
+    """Isolates restored grid-limit toggles, visible Load Profile chart, and compact references in a fragment."""
     g_col1, g_col2 = st.columns([1, 1])
     with g_col1:
         enable_grid_limit = st.toggle(
@@ -735,29 +581,56 @@ def _render_restored_inspection_controls_fragment(
         else:
             grid_limit_kw = None
 
-    with st.container(border=True):
-        rc_col1, rc_col2 = st.columns([3.4, 1.3])
-        with rc_col1:
-            st.markdown(
-                f"##### :material/check_circle: Active Consumption Profile Confirmed\n\n"
-                f"**Dataset:** `{file_name}` | **Peak Demand:** `{kpis.peak_kw:,.1f} kW` | "
-                f"**Total Energy:** `{kpis.total_kwh:,.0f} kWh` | **Average Power:** `{kpis.avg_kw:,.1f} kW`  \n"
-                f":material/bolt: **Active Power Stream:** Total Demand (kW)"
-            )
-        with rc_col2:
-            st.caption(":material/lock: Confirmed from Active Session")
+    plot_pwr_cols = [c for c in selected_power_cols if c in df_clean.columns and c != total_col]
+    if not plot_pwr_cols:
+        plot_pwr_cols = [total_col]
 
-    _render_optional_raw_inspection_fragment(
+    st.subheader("3. Interactive Load Profile Curve Preview")
+    fig = create_csv_inspector_figure(
         df_clean=df_clean,
         file_name=file_name,
-        active_pwr_cols=selected_power_cols,
+        selected_power_cols=plot_pwr_cols,
+        total_col=total_col,
+        peak_kw=kpis.peak_kw,
+        grid_limit_kw=grid_limit_kw,
+    )
+    st.plotly_chart(
+        fig,
+        use_container_width=True,
+        config={"scrollZoom": False, "displayModeBar": "hover", "responsive": True},
+    )
+
+    if enable_grid_limit and grid_limit_kw:
+        series = df_clean[total_col]
+        overload_diff = (series - grid_limit_kw).clip(lower=0.0)
+        overload_peak_kw = float(overload_diff.max())
+        overload_hours = float((series > grid_limit_kw).sum() * 0.25)
+        overload_kwh = float(overload_diff.sum() * 0.25)
+        has_violation = overload_peak_kw > 0.0
+
+        st.markdown("#### :material/warning: Grid Capacity Overload Analysis")
+        o_col1, o_col2, o_col3 = st.columns(3)
+        with o_col1:
+            status_style = "alert" if has_violation else "ok"
+            status_title = "Grid Overload Peak" if has_violation else "Grid Status"
+            val_str = f"+{overload_peak_kw:.1f} kW" if has_violation else "Within Limit"
+            render_kpi_card(status_title, val_str, f"Max Limit: {grid_limit_kw:.1f} kW", status=status_style)
+        with o_col2:
+            render_kpi_card("Overload Duration", f"{overload_hours:.2f} hrs", f"{int(overload_hours * 4)} intervals (15-min)")
+        with o_col3:
+            render_kpi_card("Overload Energy", f"{overload_kwh:.1f} kWh", "Excess Energy over Limit")
+
+    _render_annual_calculation_profile_section(
+        df_clean=df_clean,
         total_col=total_col,
         kpis=kpis,
-        grid_limit_kw=grid_limit_kw,
+        file_name=file_name,
         key_prefix=key_prefix,
-        expander_label=":material/visibility: Inspect Raw Load Profile Curve & 365-Day Baseline (Optional)",
-        checkbox_key=f"{key_prefix}_restored_load_raw_charts",
     )
+
+    with st.expander(":material/table_chart: Processed Raw Data Table Preview", expanded=False):
+        if st.checkbox("Display Full Data Table", value=False, key=f"{key_prefix}_restored_show_tbl"):
+            st.dataframe(df_clean, use_container_width=True, height=220)
 
 
 def _render_restored_csv_inspector(key_prefix: str = "csv_inspector") -> None:
@@ -874,6 +747,7 @@ def _render_restored_csv_inspector(key_prefix: str = "csv_inspector") -> None:
     )
 
 
+@st.fragment
 def _render_annual_calculation_profile_section(
     df_clean: pd.DataFrame,
     total_col: str,
@@ -882,43 +756,43 @@ def _render_annual_calculation_profile_section(
     key_prefix: str
 ) -> None:
     """
-    Renders the Standardized 365-Day Annual Baseline Profile & Plain-Language Calculation Guide.
-    Allows inspecting the 1-year reference profile in full 15-min resolution and explains how it is derived.
+    Renders the standardized 365-day annual baseline reference profile inside a compact,
+    fragment-isolated collapsed expander with lazy on-demand rendering.
     """
-    st.write("")
-    st.subheader("5. Standardized 365-Day Annual Baseline Profile & Calculation Basis")
-    st.caption(
-        "Downstream modules (**Tab 2: Contracts & Tariffs**, **Tab 3: Solar PV Sizing & Coupling**, and **Tab 4: BESS Storage**) "
-        "rely on a standardized 365-day annual calculation profile. Inspect the derived reference year and calculation methodology below:"
-    )
+    with st.expander(":material/calendar_month: Full-Year Reference Profile (365-Day Chart & Monthly Table)", expanded=False):
+        st.caption(
+            "Downstream modules (**Tab 2: Contracts & Tariffs**, **Tab 3: Solar PV Sizing & Coupling**, and **Tab 4: BESS Storage**) "
+            "rely on a standardized 365-day annual calculation profile derived from your selected columns."
+        )
+        if not st.checkbox(
+            "Load 365-Day Curve & 12-Month Breakdown",
+            value=False,
+            key=f"{key_prefix}_load_365_ref_{file_name}",
+        ):
+            return
 
-    # 1. Compute 365-Day baseline statistics and 12-month calendar aggregation
-    duration_days = float(getattr(kpis, "duration_days", 365.0) or 365.0)
-    total_energy_kwh = float(getattr(kpis, "total_kwh", 0.0) or 0.0)
-    peak_demand_kw = float(getattr(kpis, "peak_kw", 0.0) or 0.0)
-    step_hours = float(getattr(kpis, "hours_per_step", 0.25) or 0.25)
+        # 1. Compute 365-Day baseline statistics and 12-month calendar aggregation
+        duration_days = float(getattr(kpis, "duration_days", 365.0) or 365.0)
+        total_energy_kwh = float(getattr(kpis, "total_kwh", 0.0) or 0.0)
+        peak_demand_kw = float(getattr(kpis, "peak_kw", 0.0) or 0.0)
+        step_hours = float(getattr(kpis, "hours_per_step", 0.25) or 0.25)
 
-    if duration_days > 0:
-        annual_scale = (365.0 / duration_days) if duration_days != 365.0 else 1.0
-        annualized_energy_kwh = total_energy_kwh * annual_scale
-    else:
-        annualized_energy_kwh = total_energy_kwh
+        if duration_days > 0:
+            annual_scale = (365.0 / duration_days) if duration_days != 365.0 else 1.0
+            annualized_energy_kwh = total_energy_kwh * annual_scale
+        else:
+            annualized_energy_kwh = total_energy_kwh
 
-    annual_avg_kw = annualized_energy_kwh / 8760.0
-    annual_load_factor = (annual_avg_kw / peak_demand_kw * 100.0) if peak_demand_kw > 0 else 0.0
+        # 2. Extract 365-Day slice for full 15-min timeseries visualization
+        if "timestamp" in df_clean.columns and pd.api.types.is_datetime64_any_dtype(df_clean["timestamp"]):
+            min_ts = df_clean["timestamp"].min()
+            end_365_ts = min_ts + pd.Timedelta(days=365)
+            df_365 = df_clean[(df_clean["timestamp"] >= min_ts) & (df_clean["timestamp"] < end_365_ts)].copy()
+            if len(df_365) < 96:
+                df_365 = df_clean.copy()
+        else:
+            df_365 = df_clean.iloc[:min(len(df_clean), 35040)].copy()
 
-    # 2. Extract 365-Day slice for full 15-min timeseries visualization
-    if "timestamp" in df_clean.columns and pd.api.types.is_datetime64_any_dtype(df_clean["timestamp"]):
-        min_ts = df_clean["timestamp"].min()
-        end_365_ts = min_ts + pd.Timedelta(days=365)
-        df_365 = df_clean[(df_clean["timestamp"] >= min_ts) & (df_clean["timestamp"] < end_365_ts)].copy()
-        if len(df_365) < 96:
-            df_365 = df_clean.copy()
-    else:
-        df_365 = df_clean.iloc[:min(len(df_clean), 35040)].copy()
-
-    # 3. Interactive Inspection Expander (Auf Knopfdruck einsehen)
-    with st.expander(":material/visibility: **Inspect 365-Day Reference Profile (15-Min Timeseries & Monthly Schedule)**", expanded=False):
         insp_tab1, insp_tab2 = st.tabs([
             ":material/timeline: 15-Minute Annual Curve (35,040 Intervals)",
             ":material/calendar_month: 12-Month Calendar Schedule & Table"

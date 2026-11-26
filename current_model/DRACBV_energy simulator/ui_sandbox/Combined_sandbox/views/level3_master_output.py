@@ -19,6 +19,8 @@ from .state_and_helpers import (
     summarize_bess_window_energy,
     extract_combined_solar_phase_events,
     summarize_solar_window_energy,
+    extract_grid_excess_phase_events,
+    summarize_grid_excess_window_energy,
     normalize_date_range_input,
 )
 
@@ -288,6 +290,101 @@ def _render_solar_phase_log_expander(sim_res) -> None:
 
 
 @st.fragment
+def _render_grid_excess_phase_log_fragment(sim_res) -> None:
+    """Renders a fragment-isolated collapsible Grid Excess Phase Event Log & Date-Range Summary."""
+    ts_raw = getattr(sim_res, "timestamps", None)
+    if ts_raw is None or len(ts_raw) == 0:
+        return
+    ts_idx = pd.DatetimeIndex(ts_raw)
+    min_d, max_d = ts_idx.min().date(), ts_idx.max().date()
+    cfg = getattr(sim_res, "system_config", None)
+    grid_lim = float(getattr(cfg, "grid_limit_kw", 0.0) or 0.0)
+
+    with st.expander("Grid Excess Phases (Energy per Event)", expanded=False, icon=":material/warning:"):
+        raw_range = st.date_input(
+            "Date Range Filter",
+            value=(min_d, max_d),
+            min_value=min_d,
+            max_value=max_d,
+            key="comb_grid_excess_phase_date_range",
+        )
+        start_dt, end_dt, d0, d1 = normalize_date_range_input(raw_range)
+
+        fp = st.session_state.get("comb_dispatch_fp")
+        cached_exc = st.session_state.get("comb_cached_grid_excess_phase")
+        if isinstance(cached_exc, tuple) and len(cached_exc) == 2 and cached_exc[0] == fp and fp is not None:
+            excess_res = cached_exc[1]
+        else:
+            excess_res = extract_grid_excess_phase_events(sim_res)
+            if fp is not None:
+                st.session_state["comb_cached_grid_excess_phase"] = (fp, excess_res)
+
+        win = summarize_grid_excess_window_energy(sim_res, start_dt, end_dt)
+
+        df_ev = excess_res.events_df
+        if not df_ev.empty:
+            s_dt = pd.to_datetime(df_ev["Start"])
+            e_dt = pd.to_datetime(df_ev["End"])
+            df_win = df_ev[(s_dt <= end_dt) & (e_dt >= start_dt)].copy()
+        else:
+            df_win = df_ev.copy()
+
+        if not df_win.empty:
+            top_ev = df_win.loc[df_win["Excess Energy (kWh)"].idxmax()]
+            max_ev_kwh = float(top_ev["Excess Energy (kWh)"])
+            max_ev_h = float(top_ev["Duration (h)"])
+            long_ev = df_win.loc[df_win["Duration (h)"].idxmax()]
+            longest_h = float(long_ev["Duration (h)"])
+            longest_peak_kw = float(long_ev["Peak Excess (kW)"])
+        else:
+            max_ev_kwh, max_ev_h = 0.0, 0.0
+            longest_h, longest_peak_kw = 0.0, 0.0
+
+        k1, k2, k3, k4 = st.columns(4)
+        k1.metric(
+            "Window Grid Excess",
+            f"{fmt_num(win['excess_kwh'], 1)} kWh",
+            delta=f"{len(df_win)} phases | {fmt_num(win['excess_hours'], 1)} hrs",
+            delta_color="off",
+        )
+        k2.metric(
+            "Peak Excess Power",
+            f"{fmt_num(win['peak_excess_kw'], 1)} kW",
+            delta=f"Above {fmt_num(grid_lim, 0)} kW limit",
+            delta_color="off",
+        )
+        k3.metric(
+            "Largest Single Excess Phase",
+            f"{fmt_num(max_ev_kwh, 1)} kWh",
+            delta=f"{fmt_num(max_ev_h, 2)} h event",
+            delta_color="off",
+        )
+        k4.metric(
+            "Longest Excess Duration",
+            f"{fmt_num(longest_h, 2)} h",
+            delta=f"Peak {fmt_num(longest_peak_kw, 1)} kW",
+            delta_color="off",
+        )
+
+        if df_win.empty:
+            st.info("No Grid Excess phases matched the selected date range.")
+        else:
+            st.dataframe(df_win, use_container_width=True, hide_index=True)
+            st.download_button(
+                label="Download Grid Excess Log (.csv)",
+                data=df_win.to_csv(index=False).encode("utf-8"),
+                file_name=f"Grid_Excess_Phase_Events_{d0}_{d1}.csv",
+                mime="text/csv",
+                icon=":material/download:",
+                key="comb_grid_excess_phase_csv_dl",
+            )
+        st.caption(
+            "Shows contiguous intervals where remaining Grid Import would exceed the contracted Grid Limit. "
+            "Toggle **Grid Excess Phase (kWh)** in the chart legend above to show excess energy labels directly on the plot."
+        )
+
+
+@st.fragment
 def _render_master_dispatch_chart_fragment(sim_res) -> None:
     """Renders the 15-minute dispatch chart matching the BESS Sandbox standard."""
     kpis = getattr(sim_res, "kpis", None)
@@ -415,6 +512,8 @@ def _render_master_dispatch_chart_fragment(sim_res) -> None:
             _render_bess_phase_log_expander(sim_res)
         if cfg is not None and cfg.enable_solar:
             _render_solar_phase_log_expander(sim_res)
+        if has_unmet:
+            _render_grid_excess_phase_log_fragment(sim_res)
 
         with st.expander("Customize Chart Colors", expanded=False, icon=":material/palette:"):
             st.caption("Adjust the line and fill colors of each component in the Power Flow chart.")

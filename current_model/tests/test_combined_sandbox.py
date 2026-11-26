@@ -2983,6 +2983,159 @@ class TestCombinedSandbox(unittest.TestCase):
         self.assertIn('title="Total CAPEX"', ui_src)
         self.assertIn("Payback Period", ui_src)
 
+    def test_grid_excess_phase_events_hover_labels_and_log(self):
+        """Verifies Grid Excess phase segmentation, hover tooltips, peak labels, and single-source CSV/Solar UI updates."""
+        import ast
+        import copy
+        from current_model.ui_sandbox.Combined_sandbox.combined_sandbox_engine import (
+            CombinedSystemConfig,
+            InteractionRulesConfig,
+            extract_grid_excess_phase_events,
+            simulate_combined_system_dispatch,
+            summarize_grid_excess_window_energy,
+        )
+
+        # 1. Pure-Python isolation check (zero Streamlit imports in engine/grid_excess_phase_events.py)
+        ge_path = os.path.abspath(
+            os.path.join(
+                os.path.dirname(__file__),
+                "..",
+                "ui_sandbox",
+                "Combined_sandbox",
+                "engine",
+                "grid_excess_phase_events.py",
+            )
+        )
+        with open(ge_path, "r", encoding="utf-8") as f:
+            ge_src = f.read()
+        ge_tree = ast.parse(ge_src, filename=ge_path)
+        for node in ast.walk(ge_tree):
+            if isinstance(node, ast.Import):
+                for alias in node.names:
+                    self.assertNotIn("streamlit", alias.name)
+            elif isinstance(node, ast.ImportFrom) and node.module:
+                self.assertNotIn("streamlit", node.module)
+
+        # 2. Energy conservation across full 35,040-step grid-only overload simulation
+        cfg = CombinedSystemConfig(
+            enable_grid=True,
+            grid_limit_kw=150.0,
+            enable_solar=False,
+            enable_battery=False,
+            enable_generator=False,
+        )
+        sim_res = simulate_combined_system_dispatch(
+            load_kw=self.load_series.power_kw,
+            timestamps=self.load_series.timestamps,
+            system_cfg=cfg,
+            rules_cfg=InteractionRulesConfig(),
+        )
+        exc_res = extract_grid_excess_phase_events(sim_res, threshold_kw=0.0, merge_gap_steps=0)
+        df_exc = exc_res.events_df
+        self.assertFalse(df_exc.empty)
+        expected_exc_kwh = float(np.sum(np.maximum(0.0, sim_res.unmet_overload_kw)) * 0.25)
+        self.assertAlmostEqual(
+            float(df_exc["Excess Energy (kWh)"].sum()),
+            expected_exc_kwh,
+            delta=max(2.0, 0.005 * expected_exc_kwh),
+        )
+
+        # 3. Deterministic synthetic run splitting, is_gap safety, merge_gap_steps, and window summary
+        syn = copy.deepcopy(sim_res)
+        n_syn = 16
+        syn.timestamps = pd.date_range("2025-06-01 00:00", periods=n_syn, freq="15min")
+        syn.is_gap = np.zeros(n_syn, dtype=bool)
+        syn.unmet_overload_kw = np.zeros(n_syn, dtype=float)
+        syn.load_kw = np.full(n_syn, 150.0, dtype=float)
+
+        # Run A: steps [1..3) -> 40 kW excess (20 kWh)
+        syn.unmet_overload_kw[1:3] = 40.0
+        syn.load_kw[1:3] = 190.0
+        # 2-step idle gap [3..5), Run B: steps [5..7) -> 60 kW excess (30 kWh)
+        syn.unmet_overload_kw[5:7] = 60.0
+        syn.load_kw[5:7] = 210.0
+        # Data gap at step 8 between [5..7) and [9..11) -> 80 kW excess (40 kWh)
+        syn.is_gap[8] = True
+        syn.unmet_overload_kw[9:11] = 80.0
+        syn.load_kw[9:11] = 230.0
+
+        res_strict = extract_grid_excess_phase_events(syn, threshold_kw=0.05, merge_gap_steps=0)
+        self.assertEqual(len(res_strict.events_df), 3)
+
+        res_merged = extract_grid_excess_phase_events(syn, threshold_kw=0.05, merge_gap_steps=2)
+        # Run A + B merge (50 kWh), while step 8 is_gap blocks merging with [9..11) (40 kWh)
+        self.assertEqual(len(res_merged.events_df), 2)
+        self.assertAlmostEqual(float(res_merged.events_df.loc[0, "Excess Energy (kWh)"]), 50.0, places=1)
+        self.assertAlmostEqual(float(res_merged.events_df.loc[1, "Excess Energy (kWh)"]), 40.0, places=1)
+
+        win = summarize_grid_excess_window_energy(syn, "2025-06-01 00:00", "2025-06-01 01:30")
+        self.assertAlmostEqual(win["excess_kwh"], 50.0, places=2)
+        self.assertAlmostEqual(win["peak_excess_kw"], 60.0, places=2)
+        self.assertAlmostEqual(win["excess_hours"], 1.0, places=2)
+
+        # 4. Integrated dispatch chart Grid Excess hover suffix & legend-toggleable peak labels
+        fig_default = create_combined_dispatch_soc_figure(sim_res, timeframe="7D")
+        tr_map = {t.name: t for t in fig_default.data}
+        exc_tr = tr_map["Grid Excess (kW)"]
+        self.assertIn("%{text}", exc_tr.hovertemplate)
+        peak_exc_idx = int(np.argmax(sim_res.unmet_overload_kw))
+        zero_exc_indices = np.where(sim_res.unmet_overload_kw == 0.0)[0]
+        self.assertIn("Phase:", exc_tr.text[peak_exc_idx])
+        self.assertIn("kWh", exc_tr.text[peak_exc_idx])
+        if len(zero_exc_indices) > 0:
+            self.assertEqual(exc_tr.text[int(zero_exc_indices[0])], "")
+
+        lbl_traces = [t for t in fig_default.data if t.name == "Grid Excess Phase (kWh)"]
+        self.assertEqual(len(lbl_traces), 1)
+        self.assertEqual(lbl_traces[0].visible, "legendonly")
+
+        fig_on = create_combined_dispatch_soc_figure(sim_res, timeframe="7D", show_phase_labels=True)
+        lbl_on = [t for t in fig_on.data if t.name == "Grid Excess Phase (kWh)"]
+        self.assertTrue(lbl_on[0].visible is True)
+
+        # 5. UI source verification for Level 3 fragment, CSV inspector cleanup, and Solar wording clarification
+        ui_src = self._read_combined_ui_source()
+        self.assertIn("@st.fragment\ndef _render_grid_excess_phase_log_fragment", ui_src)
+        self.assertIn("Grid Excess Phases (Energy per Event)", ui_src)
+        self.assertIn("Annual Production vs. Demand", ui_src)
+        self.assertNotIn("Covers of Your Consumption", ui_src)
+        self.assertNotIn("Covers of Demand", ui_src)
+
+        sb_csv_path = os.path.abspath(
+            os.path.join(
+                os.path.dirname(__file__),
+                "..",
+                "ui_sandbox",
+                "Currentsituation_sandbox",
+                "consumption",
+                "csv_inspector",
+                "view.py",
+            )
+        )
+        with open(sb_csv_path, "r", encoding="utf-8") as f:
+            sb_csv_src = f.read()
+        self.assertNotIn("Select Meters & Total Load", sb_csv_src)
+        self.assertNotIn("Confirm Total Load", sb_csv_src)
+        self.assertIn("Full-Year Reference Profile", sb_csv_src)
+        self.assertIn("Using Overview Bar Grid Limit", sb_csv_src)
+
+        main_csv_path = os.path.abspath(
+            os.path.join(
+                os.path.dirname(__file__),
+                "..",
+                "ui",
+                "tab1_consumption",
+                "csv_inspector",
+                "view.py",
+            )
+        )
+        if os.path.isfile(main_csv_path):
+            with open(main_csv_path, "r", encoding="utf-8") as f:
+                main_csv_src = f.read()
+            self.assertNotIn("Sub-Meter Selection & Total Demand Confirmation", main_csv_src)
+            self.assertNotIn("Confirm Total Demand for Simulation", main_csv_src)
+            self.assertNotIn("ui_sandbox", main_csv_src)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -73,6 +73,11 @@ from .solar_phase_events import (
     extract_standalone_solar_phase_events,
     summarize_solar_window_energy,
 )
+from .grid_excess_phase_events import (
+    GridExcessPhaseEventsResult,
+    extract_grid_excess_phase_events,
+    summarize_grid_excess_window_energy,
+)
 from .financial_engine import (
     _calculate_irr,
     evaluate_combined_financials,

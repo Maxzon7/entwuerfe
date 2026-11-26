@@ -12,6 +12,7 @@ import plotly.graph_objects as go
 
 from ..combined_sandbox_engine import (
     BessPhaseEventsResult,
+    GridExcessPhaseEventsResult,
     SolarPhaseEventsResult,
 )
 
@@ -107,5 +108,22 @@ def build_solar_production_label_traces(
             solar_res.prod_label_x, solar_res.prod_label_y, solar_res.prod_label_text,
             solar_res.prod_label_hover, "Solar Phase Energy (kWh)", "solar_prod_phase_labels",
             True, vis, "top center", "#FACC15",
+        )
+    ]
+
+
+def build_grid_excess_label_traces(
+    excess_res: GridExcessPhaseEventsResult,
+    show_phase_labels: bool = False,
+) -> List[go.Scatter]:
+    """Returns legend-toggleable `Grid Excess Phase (kWh)` peak label trace for integrated dispatch."""
+    if not excess_res.label_x:
+        return []
+    vis: Any = True if show_phase_labels else "legendonly"
+    return [
+        _make_phase_text_trace(
+            excess_res.label_x, excess_res.label_y, excess_res.label_text,
+            excess_res.label_hover, "Grid Excess Phase (kWh)", "grid_excess_phase_labels",
+            True, vis, "top center", "#F87171",
         )
     ]

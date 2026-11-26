@@ -14,12 +14,14 @@ from ..combined_sandbox_engine import (
     SystemUtilizationDiagnostics,
     extract_bess_phase_events,
     extract_combined_solar_phase_events,
+    extract_grid_excess_phase_events,
     extract_standalone_solar_phase_events,
     fmt_num,
     get_plotly_separators,
 )
 from .phase_overlay_helpers import (
     build_bess_phase_label_traces,
+    build_grid_excess_label_traces,
     build_solar_direct_label_traces,
     build_solar_production_label_traces,
 )
@@ -231,6 +233,7 @@ def create_combined_dispatch_soc_figure(
     color_overrides: Optional[Dict[str, str]] = None,
     show_phase_labels: bool = False,
     merge_phase_gap_steps: int = 0,
+    merge_excess_gap_steps: int = 0,
 ) -> go.Figure:
     """
     Creates the Synchronized 2-in-1 15-Minute Master Chart matching BESS Sandbox Standard:
@@ -438,21 +441,19 @@ def create_combined_dispatch_soc_figure(
 
     # 6. Grid Excess (highlighted in red)
     if float(np.nanmax(p_unmet)) > 0.05:
+        exc_phase = extract_grid_excess_phase_events(sim_res, merge_gap_steps=merge_excess_gap_steps)
         fig.add_trace(
             go.Scattergl(
-                x=ts,
-                y=p_unmet,
-                mode="lines",
-                name="Grid Excess (kW)",
-                connectgaps=False,
-                line=dict(color=c["grid_excess"], width=1.8),
-                fill="tozeroy",
+                x=ts, y=p_unmet, text=exc_phase.excess_hover_suffix, mode="lines",
+                name="Grid Excess (kW)", connectgaps=False,
+                line=dict(color=c["grid_excess"], width=1.8), fill="tozeroy",
                 fillcolor=_hex_to_rgba(c["grid_excess"], 0.45),
-                hovertemplate="Grid Excess: <b>%{y:,.1f} kW</b><extra></extra>",
+                hovertemplate="Grid Excess: <b>%{y:,.1f} kW</b>%{text}<extra></extra>",
             ),
-            row=1,
-            col=1,
+            row=1, col=1,
         )
+        for lbl_tr in build_grid_excess_label_traces(exc_phase, show_phase_labels=show_phase_labels):
+            fig.add_trace(lbl_tr, row=1, col=1)
 
     # 7. Red dashed Grid Limit horizontal line with top-left annotation (BESS Standard)
     fig.add_hline(

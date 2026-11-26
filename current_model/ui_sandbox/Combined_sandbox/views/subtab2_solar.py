@@ -554,7 +554,7 @@ def render_subtab2_solar(load_series: LoadSeries2025) -> None:
                     step=5.0,
                     disabled=not is_active,
                     key="comb_solar_target_share_num",
-                    help="Target yearly solar production as a % of your total electricity use. Automatically updates when you apply Direct Size (kWp).",
+                    help="Target yearly PV production expressed as a percentage of your annual electricity consumption (total annual ratio, not direct self-consumption). Automatically updates when you apply Direct Size (kWp).",
                 )
             with sz_c2:
                 st.markdown("**Size & Inverter Limit:**")
@@ -693,12 +693,12 @@ def render_subtab2_solar(load_series: LoadSeries2025) -> None:
                         f"{fmt_num(solar_deriv.installed_kwp, 1)} kWp &times; {fmt_num(solar_deriv.specific_yield_kwh_per_kwp, 0)} kWh/kWp (at {fmt_num(solar_deriv.inverter_efficiency_pct, 0)}% inverter efficiency)",
                     ),
                     (
-                        "Covers of Your Consumption",
+                        "Annual Production vs. Demand",
                         f"{fmt_num(solar_deriv.effective_share_pct, 1)}%",
                         (
-                            f"Compared against your {fmt_num(ann_kwh, 0)} kWh/yr total electricity use"
+                            f"Yearly PV production equals {fmt_num(solar_deriv.effective_share_pct, 1)}% of your {fmt_num(ann_kwh, 0)} kWh/yr annual demand (total yearly ratio, not direct coverage &mdash; midday surplus is exported unless stored)."
                             if ann_kwh > 0.0
-                            else "Upload or select a consumption profile to compare against annual demand"
+                            else "Upload or select a consumption profile to compare yearly PV production against annual demand."
                         ),
                     ),
                     (
@@ -746,7 +746,7 @@ def render_subtab2_solar(load_series: LoadSeries2025) -> None:
                 f'<div style="font-size:0.95rem; color:#f8fafc; font-weight:700;">{fmt_num(solar_deriv.expected_annual_yield_kwh, 0)} kWh/yr</div></div>'
                 '<div style="color:#38BDF8; font-weight:800;">&rarr;</div>'
                 f'<div style="background-color:#06281e; border:1.5px solid #22C55E; border-radius:6px; padding:6px 10px; flex:1; min-width:140px;">'
-                f'<div style="font-size:0.70rem; color:#86EFAC; font-weight:700;">Covers of Demand</div>'
+                f'<div style="font-size:0.70rem; color:#86EFAC; font-weight:700;">vs. Annual Demand</div>'
                 f'<div style="font-size:0.95rem; color:#ffffff; font-weight:800;">{fmt_num(solar_deriv.effective_share_pct, 1)}%</div></div>'
                 '</div>'
             )
