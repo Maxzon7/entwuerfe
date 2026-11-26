@@ -17,6 +17,11 @@ from .phase_overlay_helpers import (
     build_bess_phase_label_traces,
     build_solar_direct_label_traces,
     build_solar_production_label_traces,
+    build_grid_excess_label_traces,
+)
+from .phase_focus_charts import (
+    apply_phase_focus_highlight,
+    create_phase_focus_preview_figure,
 )
 from .financial_overview_charts import (
     create_financial_cost_comparison_figure,

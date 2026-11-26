@@ -2750,8 +2750,8 @@ class TestCombinedSandbox(unittest.TestCase):
 
         # 4. Level 3 UI fragment integration
         code = self._read_combined_ui_source()
-        self.assertIn("_render_bess_phase_log_expander", code)
-        self.assertIn("comb_bess_phase_merge_pauses", code)
+        self.assertIn("render_unified_phase_overview_fragment", code)
+        self.assertIn("comb_po_merge_pauses", code)
 
     def test_solar_phase_events_hover_labels_and_log(self):
         """Verifies coupled & standalone Solar phase segmentation, energy conservation, chart overlays, and UI expanders."""
@@ -2884,7 +2884,7 @@ class TestCombinedSandbox(unittest.TestCase):
 
         # 6. UI integration source checks
         code = self._read_combined_ui_source()
-        self.assertIn("_render_solar_phase_log_expander", code)
+        self.assertIn("Phase Overview & Event Explorer", code)
         self.assertIn("Daily Solar Production Log (Energy per Day)", code)
 
     def test_eu_number_formatting_rollback_switch_and_capex_opex_terminology(self):
@@ -3096,8 +3096,8 @@ class TestCombinedSandbox(unittest.TestCase):
 
         # 5. UI source verification for Level 3 fragment, CSV inspector cleanup, and Solar wording clarification
         ui_src = self._read_combined_ui_source()
-        self.assertIn("@st.fragment\ndef _render_grid_excess_phase_log_fragment", ui_src)
-        self.assertIn("Grid Excess Phases (Energy per Event)", ui_src)
+        self.assertIn("@st.fragment\ndef render_unified_phase_overview_fragment", ui_src)
+        self.assertIn("Phase Overview & Event Explorer", ui_src)
         self.assertIn("Annual Production vs. Demand", ui_src)
         self.assertNotIn("Covers of Your Consumption", ui_src)
         self.assertNotIn("Covers of Demand", ui_src)
@@ -3136,6 +3136,147 @@ class TestCombinedSandbox(unittest.TestCase):
             self.assertNotIn("Sub-Meter Selection & Total Demand Confirmation", main_csv_src)
             self.assertNotIn("Confirm Total Demand for Simulation", main_csv_src)
             self.assertNotIn("ui_sandbox", main_csv_src)
+
+    def test_unified_phase_overview_engine_focus_charts_and_fragment(self):
+        """Verifies unified phase overview engine, energy conservation, filtering/sorting, inline focus chart, and UI controls."""
+        import ast
+        from current_model.ui_sandbox.Combined_sandbox.combined_sandbox_engine import (
+            CombinedSystemConfig,
+            InteractionRulesConfig,
+            build_phase_summary_table,
+            build_unified_phase_overview,
+            compute_event_chart_focus_window,
+            filter_and_sort_unified_phases,
+            simulate_combined_system_dispatch,
+        )
+        from current_model.ui_sandbox.Combined_sandbox.combined_charts import (
+            create_combined_dispatch_soc_figure,
+            create_phase_focus_preview_figure,
+        )
+
+        # 1. Pure-Python isolation check (zero Streamlit imports in engine/phase_overview_engine.py)
+        po_path = os.path.abspath(
+            os.path.join(
+                os.path.dirname(__file__),
+                "..",
+                "ui_sandbox",
+                "Combined_sandbox",
+                "engine",
+                "phase_overview_engine.py",
+            )
+        )
+        with open(po_path, "r", encoding="utf-8") as f:
+            po_src = f.read()
+        po_tree = ast.parse(po_src, filename=po_path)
+        for node in ast.walk(po_tree):
+            if isinstance(node, ast.Import):
+                for alias in node.names:
+                    self.assertNotIn("streamlit", alias.name)
+            elif isinstance(node, ast.ImportFrom) and node.module:
+                self.assertNotIn("streamlit", node.module)
+
+        # 2. Full 35,040-step coupled Solar + BESS + Grid Excess run
+        cfg = CombinedSystemConfig(
+            enable_grid=True,
+            grid_limit_kw=150.0,
+            enable_solar=True,
+            solar_sizing_method="direct_kwp",
+            solar_kwp=200.0,
+            enable_battery=True,
+            battery_capacity_kwh=100.0,
+            battery_power_kw=50.0,
+            enable_generator=False,
+        )
+        sim_res = simulate_combined_system_dispatch(
+            load_kw=self.load_series.power_kw,
+            timestamps=self.load_series.timestamps,
+            system_cfg=cfg,
+            rules_cfg=InteractionRulesConfig(),
+        )
+        overview = build_unified_phase_overview(sim_res)
+        self.assertFalse(overview.summary_df.empty)
+        self.assertFalse(overview.unified_events_df.empty)
+        self.assertEqual(
+            list(overview.summary_df["Phase Type"]),
+            ["Grid Excess", "Solar Production", "Battery Discharge", "Battery Charge"],
+        )
+
+        # Conservation across summary_df vs unified_events_df
+        for p_type in ("Grid Excess", "Solar Production", "Battery Discharge", "Battery Charge"):
+            sum_row = overview.summary_df[overview.summary_df["Phase Type"] == p_type].iloc[0]
+            sub_df = overview.unified_events_df[overview.unified_events_df["Type"] == p_type]
+            self.assertEqual(int(sum_row["Events (#)"]), len(sub_df))
+            self.assertAlmostEqual(
+                float(sum_row["Total Energy (kWh)"]),
+                float(sub_df["Energy (kWh)"].sum()),
+                places=1,
+            )
+
+        # 3. Filtering & Sorting
+        df_exc_only = filter_and_sort_unified_phases(
+            overview.unified_events_df,
+            phase_types=["Grid Excess"],
+            sort_by="Largest Energy (kWh)",
+        )
+        self.assertFalse(df_exc_only.empty)
+        self.assertTrue((df_exc_only["Type"] == "Grid Excess").all())
+        energies = df_exc_only["Energy (kWh)"].tolist()
+        self.assertEqual(energies, sorted(energies, reverse=True))
+
+        df_min = filter_and_sort_unified_phases(
+            overview.unified_events_df,
+            min_energy_kwh=float(energies[0]),
+        )
+        self.assertTrue((df_min["Energy (kWh)"] >= float(energies[0])).all())
+
+        # Summary window slicing
+        win_sum = build_phase_summary_table(
+            overview.unified_events_df,
+            sim_res,
+            start_ts="2025-06-01 00:00",
+            end_ts="2025-06-30 23:59",
+        )
+        self.assertEqual(len(win_sum), 4)
+
+        # 4. Focus window & inline preview figure + master chart highlight
+        top_row = df_exc_only.iloc[0]
+        w_start, w_end, hl_start, hl_end = compute_event_chart_focus_window(
+            start_str=top_row["Start"],
+            end_str=top_row["End"],
+            min_ts=sim_res.timestamps[0],
+            max_ts=sim_res.timestamps[-1],
+            pad_hours=12.0,
+        )
+        focus_ev = {
+            "phase_id": str(top_row["Phase ID"]),
+            "type": str(top_row["Type"]),
+            "start": str(top_row["Start"]),
+            "end": str(top_row["End"]),
+            "duration_h": float(top_row["Duration (h)"]),
+            "energy_kwh": float(top_row["Energy (kWh)"]),
+            "peak_kw": float(top_row["Peak Power (kW)"]),
+            "initial_range": [w_start, w_end],
+            "hl_start": hl_start,
+            "hl_end": hl_end,
+        }
+        fig_prev = create_phase_focus_preview_figure(sim_res, focus_ev, pad_hours=12.0)
+        self.assertGreater(len(fig_prev.data), 2)
+        self.assertLess(len(fig_prev.data[0].x), 500)
+        self.assertGreaterEqual(len(fig_prev.layout.shapes), 1)
+
+        fig_master = create_combined_dispatch_soc_figure(
+            sim_res,
+            initial_range=focus_ev["initial_range"],
+            focus_event=focus_ev,
+        )
+        self.assertGreaterEqual(len(fig_master.layout.shapes), 1)
+
+        # 5. UI fragment & explicit button controls check
+        ui_src = self._read_combined_ui_source()
+        self.assertIn('st.form("comb_phase_overview_filter_form")', ui_src)
+        self.assertIn("Show Selected Phase in Overview", ui_src)
+        self.assertIn("Zoom Main Chart to Selected Phase", ui_src)
+        self.assertIn("Reset Main Chart Zoom", ui_src)
 
 
 if __name__ == "__main__":

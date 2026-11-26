@@ -78,6 +78,16 @@ from .grid_excess_phase_events import (
     extract_grid_excess_phase_events,
     summarize_grid_excess_window_energy,
 )
+from .phase_overview_engine import (
+    PHASE_SUMMARY_COLUMNS,
+    UNIFIED_PHASE_COLUMNS,
+    SORT_OPTIONS,
+    UnifiedPhaseOverviewResult,
+    build_phase_summary_table,
+    build_unified_phase_overview,
+    filter_and_sort_unified_phases,
+    compute_event_chart_focus_window,
+)
 from .financial_engine import (
     _calculate_irr,
     evaluate_combined_financials,

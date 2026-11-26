@@ -5,9 +5,9 @@ on-demand Excel export fragment, and System Comparison table).
 
 from typing import Optional
 import numpy as np
-import pandas as pd
 import streamlit as st
 
+from .level3_phase_overview import render_unified_phase_overview_fragment
 from .state_and_helpers import (
     DEFAULT_POWERFLOW_COLORS,
     fmt_num,
@@ -15,13 +15,6 @@ from .state_and_helpers import (
     render_kpi_card,
     create_combined_dispatch_soc_figure,
     build_combined_verification_excel_bytes,
-    extract_bess_phase_events,
-    summarize_bess_window_energy,
-    extract_combined_solar_phase_events,
-    summarize_solar_window_energy,
-    extract_grid_excess_phase_events,
-    summarize_grid_excess_window_energy,
-    normalize_date_range_input,
 )
 
 # ======================================================================================
@@ -67,320 +60,6 @@ def _render_excel_export_fragment(sim_res) -> None:
             use_container_width=True,
             type="primary",
             key="comb_btn_dl_excel",
-        )
-
-
-def _render_bess_phase_log_expander(sim_res) -> None:
-    """Renders a collapsible BESS Charge/Discharge Phase Event Log & Date-Range Energy Calculator."""
-    ts_raw = getattr(sim_res, "timestamps", None)
-    if ts_raw is None or len(ts_raw) == 0:
-        return
-    ts_idx = pd.DatetimeIndex(ts_raw)
-    min_d = ts_idx.min().date()
-    max_d = ts_idx.max().date()
-
-    with st.expander("Battery Charge & Discharge Phases (Energy per Event)", expanded=False, icon=":material/bolt:"):
-        c1, c2, c3 = st.columns([1.2, 1.3, 1.5])
-        with c1:
-            phase_filter = st.radio(
-                "Phase Type",
-                options=["All", "Discharge", "Charge"],
-                index=0,
-                horizontal=True,
-                key="comb_bess_phase_type_filter",
-            )
-        with c2:
-            st.write("")
-            merge_pauses = st.checkbox(
-                "Merge pauses <= 30 min",
-                value=False,
-                key="comb_bess_phase_merge_pauses",
-                help=(
-                    "Combines adjacent phases separated by up to two 15-minute idle intervals "
-                    "(never across data gaps or opposite BESS activity)."
-                ),
-            )
-        with c3:
-            raw_range = st.date_input(
-                "Date Range Filter",
-                value=(min_d, max_d),
-                min_value=min_d,
-                max_value=max_d,
-                key="comb_bess_phase_date_range",
-            )
-
-        start_dt, end_dt, d0, d1 = normalize_date_range_input(raw_range)
-
-        phase_res = extract_bess_phase_events(
-            sim_res,
-            merge_gap_steps=2 if merge_pauses else 0,
-        )
-        win = summarize_bess_window_energy(sim_res, start_dt, end_dt)
-
-        df_ev = phase_res.events_df
-        if not df_ev.empty:
-            s_dt = pd.to_datetime(df_ev["Start"])
-            e_dt = pd.to_datetime(df_ev["End"])
-            df_win = df_ev[(s_dt <= end_dt) & (e_dt >= start_dt)].copy()
-        else:
-            df_win = df_ev.copy()
-
-        if phase_filter != "All" and not df_win.empty:
-            df_show = df_win[df_win["Type"] == phase_filter].copy()
-        else:
-            df_show = df_win
-
-        dis_df = df_win[df_win["Type"] == "Discharge"] if not df_win.empty else df_win
-        chg_df = df_win[df_win["Type"] == "Charge"] if not df_win.empty else df_win
-
-        if not dis_df.empty:
-            top_dis = dis_df.loc[dis_df["Energy AC (kWh)"].idxmax()]
-            max_dis_kwh = float(top_dis["Energy AC (kWh)"])
-            max_dis_h = float(top_dis["Duration (h)"])
-        else:
-            max_dis_kwh, max_dis_h = 0.0, 0.0
-
-        if not chg_df.empty:
-            top_chg = chg_df.loc[chg_df["Energy AC (kWh)"].idxmax()]
-            max_chg_kwh = float(top_chg["Energy AC (kWh)"])
-            max_chg_h = float(top_chg["Duration (h)"])
-        else:
-            max_chg_kwh, max_chg_h = 0.0, 0.0
-
-        chg_tot = max(1e-6, win["charge_total_kwh"])
-        solar_pct = (win["charge_solar_kwh"] / chg_tot) * 100.0 if win["charge_total_kwh"] > 0 else 0.0
-
-        k1, k2, k3, k4 = st.columns(4)
-        k1.metric(
-            "Window Discharge (AC)",
-            f"{fmt_num(win['discharge_kwh'], 1)} kWh",
-            delta=f"{len(dis_df)} phases | Peak {fmt_num(win['peak_discharge_kw'], 1)} kW",
-            delta_color="off",
-        )
-        k2.metric(
-            "Largest Single Discharge",
-            f"{fmt_num(max_dis_kwh, 1)} kWh",
-            delta=f"{fmt_num(max_dis_h, 2)} h event",
-            delta_color="off",
-        )
-        k3.metric(
-            "Window Charge (AC)",
-            f"{fmt_num(win['charge_total_kwh'], 1)} kWh",
-            delta=f"{len(chg_df)} phases | Solar {fmt_num(solar_pct, 0)}%",
-            delta_color="off",
-        )
-        k4.metric(
-            "Largest Single Charge",
-            f"{fmt_num(max_chg_kwh, 1)} kWh",
-            delta=f"{fmt_num(max_chg_h, 2)} h event",
-            delta_color="off",
-        )
-
-        if df_show.empty:
-            st.info("No Charge/Discharge phases matched the selected date range and filter.")
-        else:
-            st.dataframe(df_show, use_container_width=True, hide_index=True)
-            st.download_button(
-                label="Download Phase Log (.csv)",
-                data=df_show.to_csv(index=False).encode("utf-8"),
-                file_name=f"BESS_Phase_Events_{d0}_{d1}.csv",
-                mime="text/csv",
-                icon=":material/download:",
-                key="comb_bess_phase_csv_dl",
-            )
-        st.caption(
-            "Phase energies represent AC-side energy delivered or absorbed (kWh), which differs from "
-            "internal SoC energy change by inverter and round-trip efficiency (RTE). Toggle "
-            "**BESS Phase Energy (kWh)** in the chart legend to show peak labels directly on the plot."
-        )
-
-
-def _render_solar_phase_log_expander(sim_res) -> None:
-    """Renders a collapsible Solar Production & Direct Use Phase Event Log with Date-Range Energy Summary."""
-    ts_raw = getattr(sim_res, "timestamps", None)
-    if ts_raw is None or len(ts_raw) == 0:
-        return
-    ts_idx = pd.DatetimeIndex(ts_raw)
-    min_d, max_d = ts_idx.min().date(), ts_idx.max().date()
-
-    with st.expander("Solar Production & Direct Use Phases (Energy per Day)", expanded=False, icon=":material/solar_power:"):
-        raw_range = st.date_input(
-            "Date Range Filter",
-            value=(min_d, max_d),
-            min_value=min_d,
-            max_value=max_d,
-            key="comb_solar_phase_date_range",
-        )
-        start_dt, end_dt, d0, d1 = normalize_date_range_input(raw_range)
-
-        solar_res = extract_combined_solar_phase_events(sim_res)
-        win = summarize_solar_window_energy(
-            timestamps=ts_idx,
-            start_ts=start_dt,
-            end_ts=end_dt,
-            solar_production_kw=sim_res.solar_gen_kw,
-            solar_potential_kw=getattr(sim_res, "solar_potential_kw", None),
-            solar_direct_kw=sim_res.solar_direct_kw,
-            bess_charge_solar_kw=sim_res.bess_charge_solar_kw,
-            solar_export_kw=sim_res.solar_export_kw,
-            is_gap=getattr(sim_res, "is_gap", None),
-        )
-
-        df_ev = solar_res.events_df
-        if not df_ev.empty:
-            s_dt = pd.to_datetime(df_ev["Start"])
-            e_dt = pd.to_datetime(df_ev["End"])
-            df_win = df_ev[(s_dt <= end_dt) & (e_dt >= start_dt)].copy()
-        else:
-            df_win = df_ev.copy()
-
-        if not df_win.empty:
-            top_day = df_win.loc[df_win["Solar Production AC (kWh)"].idxmax()]
-            max_day_kwh = float(top_day["Solar Production AC (kWh)"])
-            max_day_h = float(top_day["Daylight (h)"])
-        else:
-            max_day_kwh, max_day_h = 0.0, 0.0
-
-        prod_tot = max(1e-6, win["production_kwh"])
-        dir_share = (win["direct_kwh"] / prod_tot) * 100.0 if win["production_kwh"] > 0 else 0.0
-
-        k1, k2, k3, k4 = st.columns(4)
-        k1.metric(
-            "Window Solar Production (AC)",
-            f"{fmt_num(win['production_kwh'], 1)} kWh",
-            delta=f"{len(df_win)} phases | Peak {fmt_num(win['peak_production_kw'], 1)} kW",
-            delta_color="off",
-        )
-        k2.metric(
-            "Window Direct Load Use",
-            f"{fmt_num(win['direct_kwh'], 1)} kWh",
-            delta=f"{fmt_num(dir_share, 0)}% direct | Peak {fmt_num(win['peak_direct_kw'], 1)} kW",
-            delta_color="off",
-        )
-        k3.metric(
-            "To Battery / Grid Export",
-            f"{fmt_num(win['to_battery_kwh'], 1)} / {fmt_num(win['export_kwh'], 1)} kWh",
-            delta=f"Clipped: {fmt_num(win['clipped_kwh'], 1)} kWh",
-            delta_color="off",
-        )
-        k4.metric(
-            "Peak Solar Production Day",
-            f"{fmt_num(max_day_kwh, 1)} kWh",
-            delta=f"{fmt_num(max_day_h, 2)} h daylight",
-            delta_color="off",
-        )
-
-        if df_win.empty:
-            st.info("No Solar production phases matched the selected date range.")
-        else:
-            st.dataframe(df_win, use_container_width=True, hide_index=True)
-            st.download_button(
-                label="Download Solar Phase Log (.csv)",
-                data=df_win.to_csv(index=False).encode("utf-8"),
-                file_name=f"Solar_Phase_Events_{d0}_{d1}.csv",
-                mime="text/csv",
-                icon=":material/download:",
-                key="comb_solar_phase_csv_dl",
-            )
-        st.caption(
-            "Shows usable AC solar generation per daylight phase, split into direct facility consumption, "
-            "BESS charging, and grid export. Toggle **Solar Direct Phase (kWh)** in the chart legend above "
-            "to show peak energy labels directly on the plot."
-        )
-
-
-@st.fragment
-def _render_grid_excess_phase_log_fragment(sim_res) -> None:
-    """Renders a fragment-isolated collapsible Grid Excess Phase Event Log & Date-Range Summary."""
-    ts_raw = getattr(sim_res, "timestamps", None)
-    if ts_raw is None or len(ts_raw) == 0:
-        return
-    ts_idx = pd.DatetimeIndex(ts_raw)
-    min_d, max_d = ts_idx.min().date(), ts_idx.max().date()
-    cfg = getattr(sim_res, "system_config", None)
-    grid_lim = float(getattr(cfg, "grid_limit_kw", 0.0) or 0.0)
-
-    with st.expander("Grid Excess Phases (Energy per Event)", expanded=False, icon=":material/warning:"):
-        raw_range = st.date_input(
-            "Date Range Filter",
-            value=(min_d, max_d),
-            min_value=min_d,
-            max_value=max_d,
-            key="comb_grid_excess_phase_date_range",
-        )
-        start_dt, end_dt, d0, d1 = normalize_date_range_input(raw_range)
-
-        fp = st.session_state.get("comb_dispatch_fp")
-        cached_exc = st.session_state.get("comb_cached_grid_excess_phase")
-        if isinstance(cached_exc, tuple) and len(cached_exc) == 2 and cached_exc[0] == fp and fp is not None:
-            excess_res = cached_exc[1]
-        else:
-            excess_res = extract_grid_excess_phase_events(sim_res)
-            if fp is not None:
-                st.session_state["comb_cached_grid_excess_phase"] = (fp, excess_res)
-
-        win = summarize_grid_excess_window_energy(sim_res, start_dt, end_dt)
-
-        df_ev = excess_res.events_df
-        if not df_ev.empty:
-            s_dt = pd.to_datetime(df_ev["Start"])
-            e_dt = pd.to_datetime(df_ev["End"])
-            df_win = df_ev[(s_dt <= end_dt) & (e_dt >= start_dt)].copy()
-        else:
-            df_win = df_ev.copy()
-
-        if not df_win.empty:
-            top_ev = df_win.loc[df_win["Excess Energy (kWh)"].idxmax()]
-            max_ev_kwh = float(top_ev["Excess Energy (kWh)"])
-            max_ev_h = float(top_ev["Duration (h)"])
-            long_ev = df_win.loc[df_win["Duration (h)"].idxmax()]
-            longest_h = float(long_ev["Duration (h)"])
-            longest_peak_kw = float(long_ev["Peak Excess (kW)"])
-        else:
-            max_ev_kwh, max_ev_h = 0.0, 0.0
-            longest_h, longest_peak_kw = 0.0, 0.0
-
-        k1, k2, k3, k4 = st.columns(4)
-        k1.metric(
-            "Window Grid Excess",
-            f"{fmt_num(win['excess_kwh'], 1)} kWh",
-            delta=f"{len(df_win)} phases | {fmt_num(win['excess_hours'], 1)} hrs",
-            delta_color="off",
-        )
-        k2.metric(
-            "Peak Excess Power",
-            f"{fmt_num(win['peak_excess_kw'], 1)} kW",
-            delta=f"Above {fmt_num(grid_lim, 0)} kW limit",
-            delta_color="off",
-        )
-        k3.metric(
-            "Largest Single Excess Phase",
-            f"{fmt_num(max_ev_kwh, 1)} kWh",
-            delta=f"{fmt_num(max_ev_h, 2)} h event",
-            delta_color="off",
-        )
-        k4.metric(
-            "Longest Excess Duration",
-            f"{fmt_num(longest_h, 2)} h",
-            delta=f"Peak {fmt_num(longest_peak_kw, 1)} kW",
-            delta_color="off",
-        )
-
-        if df_win.empty:
-            st.info("No Grid Excess phases matched the selected date range.")
-        else:
-            st.dataframe(df_win, use_container_width=True, hide_index=True)
-            st.download_button(
-                label="Download Grid Excess Log (.csv)",
-                data=df_win.to_csv(index=False).encode("utf-8"),
-                file_name=f"Grid_Excess_Phase_Events_{d0}_{d1}.csv",
-                mime="text/csv",
-                icon=":material/download:",
-                key="comb_grid_excess_phase_csv_dl",
-            )
-        st.caption(
-            "Shows contiguous intervals where remaining Grid Import would exceed the contracted Grid Limit. "
-            "Toggle **Grid Excess Phase (kWh)** in the chart legend above to show excess energy labels directly on the plot."
         )
 
 
@@ -491,11 +170,34 @@ def _render_master_dispatch_chart_fragment(sim_res) -> None:
             _render_excel_export_fragment(sim_res)
 
         color_overrides = dict(st.session_state.get("comb_powerflow_colors") or DEFAULT_POWERFLOW_COLORS)
-        merge_pauses = bool(st.session_state.get("comb_bess_phase_merge_pauses", False))
+        merge_pauses = bool(st.session_state.get("comb_po_merge_pauses", False))
+        cur_fp = st.session_state.get("comb_dispatch_fp")
+        focus_ev = st.session_state.get("comb_master_focus_event")
+        if isinstance(focus_ev, dict) and focus_ev.get("fp") != cur_fp:
+            st.session_state.pop("comb_master_focus_event", None)
+            focus_ev = None
+
+        if isinstance(focus_ev, dict):
+            fc1, fc2 = st.columns([3.5, 1.1])
+            with fc1:
+                st.info(
+                    f":material/zoom_in: **Focused on Phase `{focus_ev.get('phase_id', '')}` ({focus_ev.get('type', '')}):** "
+                    f"{focus_ev.get('start', '')} to {focus_ev.get('end', '')} | "
+                    f"**{fmt_num(float(focus_ev.get('energy_kwh', 0.0)), 1)} kWh** ({fmt_num(float(focus_ev.get('duration_h', 0.0)), 2)} h)"
+                )
+            with fc2:
+                st.write("")
+                if st.button("Reset Chart Zoom", icon=":material/zoom_out_map:", use_container_width=True, key="comb_master_reset_zoom_btn"):
+                    st.session_state.pop("comb_master_focus_event", None)
+                    st.rerun(scope="fragment")
+
         fig_master = create_combined_dispatch_soc_figure(
             sim_res=sim_res,
+            initial_range=focus_ev.get("initial_range") if isinstance(focus_ev, dict) else None,
             color_overrides=color_overrides,
             merge_phase_gap_steps=2 if merge_pauses else 0,
+            merge_excess_gap_steps=2 if merge_pauses else 0,
+            focus_event=focus_ev if isinstance(focus_ev, dict) else None,
         )
         st.plotly_chart(
             fig_master,
@@ -507,13 +209,6 @@ def _render_master_dispatch_chart_fragment(sim_res) -> None:
             },
             key="comb_master_dispatch_chart",
         )
-
-        if cfg is not None and cfg.enable_battery:
-            _render_bess_phase_log_expander(sim_res)
-        if cfg is not None and cfg.enable_solar:
-            _render_solar_phase_log_expander(sim_res)
-        if has_unmet:
-            _render_grid_excess_phase_log_fragment(sim_res)
 
         with st.expander("Customize Chart Colors", expanded=False, icon=":material/palette:"):
             st.caption("Adjust the line and fill colors of each component in the Power Flow chart.")
@@ -630,6 +325,9 @@ def render_level3_permanent_master_output(sim_res) -> None:
 
     # 2. Shared Synchronized 15-Minute Master Chart (isolated in fragment)
     _render_master_dispatch_chart_fragment(sim_res=sim_res)
+
+    # 2b. Unified Phase Overview & Event Explorer (isolated in sibling fragment)
+    render_unified_phase_overview_fragment(sim_res=sim_res)
 
     # 3. Compact System Comparison Table
     with st.container(border=True):

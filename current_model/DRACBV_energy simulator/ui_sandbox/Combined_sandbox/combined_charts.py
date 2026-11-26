@@ -15,6 +15,8 @@ from .charts import (
     compute_focus_range_for_timestamps,
     _mask_gap_for_webgl_fill,
     create_combined_dispatch_soc_figure,
+    apply_phase_focus_highlight,
+    create_phase_focus_preview_figure,
     create_solar_production_figure,
     create_supply_mix_pie_figure,
     create_component_utilization_bars_figure,

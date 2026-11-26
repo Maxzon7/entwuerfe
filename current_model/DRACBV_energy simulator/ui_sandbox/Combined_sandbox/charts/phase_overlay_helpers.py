@@ -7,7 +7,8 @@ WebGL dispatch traces stay untouched and `dispatch_and_mix_charts.py` stays well
 below the 960-line architectural limit.
 """
 
-from typing import Any, List
+from typing import Any, Dict, List, Optional
+import numpy as np
 import plotly.graph_objects as go
 
 from ..combined_sandbox_engine import (
@@ -15,6 +16,68 @@ from ..combined_sandbox_engine import (
     GridExcessPhaseEventsResult,
     SolarPhaseEventsResult,
 )
+
+DEFAULT_POWERFLOW_COLORS: Dict[str, str] = {
+    "facility_load": "#94A3B8",
+    "grid_import": "#3B82F6",
+    "grid_limit": "#F87171",
+    "grid_excess": "#EF4444",
+    "solar_direct": "#FACC15",
+    "solar_production": "#F59E0B",
+    "solar_potential": "#E879F9",
+    "inverter_limit": "#FACC15",
+    "bess_discharge": "#22C55E",
+    "bess_charge": "#06B6D4",
+    "bess_soc": "#A78BFA",
+    "generator_output": "#F97316",
+}
+
+
+def _hex_to_rgba(hex_color: str, alpha: float) -> str:
+    h = str(hex_color or "").strip().lstrip("#")
+    if len(h) == 6:
+        try:
+            r, g, b = int(h[0:2], 16), int(h[2:4], 16), int(h[4:6], 16)
+            return f"rgba({r}, {g}, {b}, {alpha:.2f})"
+        except ValueError:
+            pass
+    return f"rgba(148, 163, 184, {alpha:.2f})"
+
+
+def _resolve_colors(color_overrides: Optional[Dict[str, str]] = None) -> Dict[str, str]:
+    merged = dict(DEFAULT_POWERFLOW_COLORS)
+    if isinstance(color_overrides, dict):
+        for k, v in color_overrides.items():
+            if k in merged and isinstance(v, str) and v.startswith("#"):
+                merged[k] = v
+    return merged
+
+
+def _mask_gap_for_webgl_fill(arr: np.ndarray, gap_b: np.ndarray) -> np.ndarray:
+    """
+    Masks measurement data gaps for WebGL Scattergl traces that use fill='tozeroy'.
+    Sets interior gap indices to NaN (preserving blank breaks) while anchoring the
+    first and last index of multi-step gaps (>2 steps) to 0.0 so WebGL never draws
+    diagonal filled polygons across missing weeks.
+    """
+    out = np.asarray(arr, dtype=np.float32).copy()
+    if out.size == 0 or not np.any(gap_b):
+        return out
+    padded = np.empty(len(gap_b) + 2, dtype=bool)
+    padded[0] = False
+    padded[-1] = False
+    padded[1:-1] = gap_b
+    diffs = np.diff(padded.astype(np.int8))
+    starts = np.where(diffs == 1)[0]
+    ends = np.where(diffs == -1)[0]
+    for s, e in zip(starts, ends):
+        if (e - s) > 2:
+            out[s] = np.float32(0.0)
+            out[s + 1 : e - 1] = np.nan
+            out[e - 1] = np.float32(0.0)
+        else:
+            out[s:e] = np.nan
+    return out
 
 
 def _make_phase_text_trace(
