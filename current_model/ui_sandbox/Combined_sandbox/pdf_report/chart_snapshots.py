@@ -121,7 +121,10 @@ def render_plotly_png_data_uri(
     if fig is None or not fig.data:
         return None
     themed = apply_print_light_theme(fig, height=height)
-    png_bytes = themed.to_image(format="png", width=width, height=height, scale=scale)
+    try:
+        png_bytes = themed.to_image(format="png", width=width, height=height, scale=scale)
+    except Exception:
+        return None
     b64 = base64.b64encode(png_bytes).decode("ascii")
     return f"data:image/png;base64,{b64}"
 

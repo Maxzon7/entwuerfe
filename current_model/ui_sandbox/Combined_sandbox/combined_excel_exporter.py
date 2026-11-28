@@ -20,7 +20,6 @@ import io
 from typing import Any, Dict, List, Optional
 import numpy as np
 import pandas as pd
-import openpyxl
 
 from .combined_sandbox_engine import (
     RULE1_OPTIONS,
@@ -54,6 +53,13 @@ def build_combined_verification_excel_bytes(
     Respects Lazy Financials: only calls `evaluate_combined_financials` if
     `sim_res.system_config.enable_financials` is True.
     """
+    try:
+        import openpyxl
+    except ImportError as exc:
+        raise ImportError(
+            "Excel export requires 'openpyxl'. Install openpyxl>=3.1.0 to enable .xlsx downloads."
+        ) from exc
+
     cfg = sim_res.system_config
     if cfg.enable_financials and (sim_res.financial_kpis is None or sim_res.financial_config is None):
         evaluate_combined_financials(sim_res, CombinedFinancialConfig())

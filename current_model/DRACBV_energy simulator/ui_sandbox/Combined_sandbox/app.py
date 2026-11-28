@@ -49,7 +49,9 @@ try:
         render_subtab7_scenario_comparison,
         render_level3_permanent_master_output,
     )
-except ImportError:
+except ModuleNotFoundError as _exc:
+    if not (_exc.name or "").startswith("ui_sandbox"):
+        raise
     from current_model.ui_sandbox.Combined_sandbox.views import (
         apply_custom_styles,
         CombinedSystemConfig,

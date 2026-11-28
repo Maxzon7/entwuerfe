@@ -45,10 +45,13 @@ def _render_excel_export_fragment(sim_res) -> None:
             use_container_width=True,
             key="comb_btn_prep_excel",
         ):
-            st.session_state["comb_cached_excel_bytes"] = build_combined_verification_excel_bytes(
-                sim_res,
-                saved_scenarios=saved_scenarios if isinstance(saved_scenarios, dict) and saved_scenarios else None,
-            )
+            try:
+                st.session_state["comb_cached_excel_bytes"] = build_combined_verification_excel_bytes(
+                    sim_res,
+                    saved_scenarios=saved_scenarios if isinstance(saved_scenarios, dict) and saved_scenarios else None,
+                )
+            except (ImportError, OSError, RuntimeError) as exc:
+                st.error(f"Excel export unavailable: {exc}")
 
     if "comb_cached_excel_bytes" in st.session_state:
         st.download_button(

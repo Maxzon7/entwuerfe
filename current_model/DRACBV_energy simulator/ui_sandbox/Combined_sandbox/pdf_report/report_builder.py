@@ -10,8 +10,6 @@ from dataclasses import dataclass
 import datetime
 from typing import Dict, List, Optional
 
-import weasyprint
-
 from ..combined_sandbox_engine import (
     RULE1_OPTIONS,
     RULE2_OPTIONS,
@@ -455,6 +453,13 @@ def build_combined_system_pdf_bytes(
     Generates a DRACBV-branded A4 Feasibility Study PDF report in memory and returns raw PDF bytes.
     Respects Lazy Financials: evaluates financials only when `sim_res.system_config.enable_financials` is True.
     """
+    try:
+        import weasyprint
+    except (ImportError, OSError) as exc:
+        raise RuntimeError(
+            "PDF export requires 'weasyprint' and its system rendering libraries (Pango/Cairo)."
+        ) from exc
+
     opts = options or PdfReportOptions()
     cfg = sim_res.system_config
     if cfg.enable_financials and (sim_res.financial_kpis is None or sim_res.financial_config is None):

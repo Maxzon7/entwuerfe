@@ -3271,12 +3271,76 @@ class TestCombinedSandbox(unittest.TestCase):
         )
         self.assertGreaterEqual(len(fig_master.layout.shapes), 1)
 
-        # 5. UI fragment & explicit button controls check
+        # 5. UI fragment, single-selection tab sync & explicit button controls check
+        from ui_sandbox.Combined_sandbox.views.level3_phase_overview import resolve_active_tab_selection
+
+        solar_row = {"phase_id": "PV-1", "type": "Solar Production", "start": "2025-01-01 09:15", "end": "2025-01-01 16:00"}
+        excess_row = {"phase_id": "GE-1", "type": "Grid Excess", "start": "2025-01-01 08:00", "end": "2025-01-01 10:00"}
+        prev_map = {"all": None, "excess": None, "solar": solar_row, "battery": None}
+        cur_map = {"all": None, "excess": excess_row, "solar": solar_row, "battery": None}
+        chosen, chosen_tab, to_reset = resolve_active_tab_selection(cur_map, prev_map, "solar")
+        self.assertEqual(chosen_tab, "excess")
+        self.assertEqual(chosen, excess_row)
+        self.assertEqual(to_reset, ["solar"])
+
+        # After clearing solar widget, excess remains active cleanly
+        cur_after_reset = {"all": None, "excess": excess_row, "solar": None, "battery": None}
+        chosen2, chosen_tab2, to_reset2 = resolve_active_tab_selection(
+            cur_after_reset, cur_after_reset, "excess"
+        )
+        self.assertEqual(chosen_tab2, "excess")
+        self.assertEqual(chosen2, excess_row)
+        self.assertEqual(to_reset2, [])
+
+        # Unchecking active tab clears active selection
+        cur_unchecked = {"all": None, "excess": None, "solar": None, "battery": None}
+        chosen3, chosen_tab3, to_reset3 = resolve_active_tab_selection(
+            cur_unchecked, cur_after_reset, "excess"
+        )
+        self.assertIsNone(chosen3)
+        self.assertIsNone(chosen_tab3)
+        self.assertEqual(to_reset3, [])
+
         ui_src = self._read_combined_ui_source()
         self.assertIn('st.form("comb_phase_overview_filter_form")', ui_src)
         self.assertIn("Show Selected Phase in Overview", ui_src)
         self.assertIn("Zoom Main Chart to Selected Phase", ui_src)
         self.assertIn("Reset Main Chart Zoom", ui_src)
+
+    def test_lazy_optional_export_imports_and_entrypoint_requirements(self):
+        """Verifies Excel/PDF exporters import lazily without crashing startup and requirements.txt is present."""
+        import importlib
+        import sys
+        from unittest import mock
+
+        repo_root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+        combined_req = os.path.join(repo_root, "ui_sandbox", "Combined_sandbox", "requirements.txt")
+        standalone_req = os.path.join(repo_root, "requirements.txt")
+        req_to_check = combined_req if os.path.isfile(combined_req) else standalone_req
+        self.assertTrue(os.path.isfile(req_to_check), "Expected requirements.txt alongside entrypoint or export root")
+        with open(req_to_check, "r", encoding="utf-8") as fh:
+            req_txt = fh.read()
+        for pkg in ("streamlit", "plotly", "openpyxl", "weasyprint", "kaleido", "pypdf"):
+            self.assertIn(pkg, req_txt)
+
+        ex_name = "ui_sandbox.Combined_sandbox.combined_excel_exporter"
+        pdf_pkg = "ui_sandbox.Combined_sandbox.pdf_report"
+        pdf_builder = "ui_sandbox.Combined_sandbox.pdf_report.report_builder"
+        saved_mods = {
+            k: sys.modules.pop(k)
+            for k in (ex_name, pdf_builder, pdf_pkg)
+            if k in sys.modules
+        }
+        try:
+            with mock.patch.dict(sys.modules, {"openpyxl": None, "weasyprint": None}):
+                ex_mod = importlib.import_module(ex_name)
+                pdf_mod = importlib.import_module(pdf_pkg)
+                self.assertTrue(callable(ex_mod.build_combined_verification_excel_bytes))
+                self.assertTrue(callable(pdf_mod.build_combined_system_pdf_bytes))
+        finally:
+            for k in (ex_name, pdf_builder, pdf_pkg):
+                sys.modules.pop(k, None)
+            sys.modules.update(saved_mods)
 
 
 if __name__ == "__main__":

@@ -166,18 +166,21 @@ def _render_pdf_export_fragment(sim_res) -> None:
                     use_container_width=True,
                     key="comb_btn_prep_pdf",
                 ):
-                    with st.spinner("Rendering DRACBV Feasibility PDF..."):
-                        opts = PdfReportOptions(
-                            site_name=(site_name or site_default).strip(),
-                            include_charts=bool(include_charts),
-                            include_15y_cashflow=True,
-                            include_scenario_comparison=bool(include_ab),
-                        )
-                        st.session_state["comb_cached_pdf_bytes"] = build_combined_system_pdf_bytes(
-                            sim_res=sim_res,
-                            saved_scenarios=saved_scenarios if isinstance(saved_scenarios, dict) else None,
-                            options=opts,
-                        )
+                    try:
+                        with st.spinner("Rendering DRACBV Feasibility PDF..."):
+                            opts = PdfReportOptions(
+                                site_name=(site_name or site_default).strip(),
+                                include_charts=bool(include_charts),
+                                include_15y_cashflow=True,
+                                include_scenario_comparison=bool(include_ab),
+                            )
+                            st.session_state["comb_cached_pdf_bytes"] = build_combined_system_pdf_bytes(
+                                sim_res=sim_res,
+                                saved_scenarios=saved_scenarios if isinstance(saved_scenarios, dict) else None,
+                                options=opts,
+                            )
+                    except (ImportError, OSError, RuntimeError) as exc:
+                        st.error(f"PDF export unavailable: {exc}")
             if "comb_cached_pdf_bytes" in st.session_state:
                 st.download_button(
                     label="Download Feasibility PDF",

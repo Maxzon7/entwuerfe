@@ -11,7 +11,7 @@ Replaces the three separate phase expanders with a single, `@st.fragment`-isolat
       * `Zoom Main Chart to Selected Phase` & `Reset Main Chart Zoom`
 """
 
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
 import pandas as pd
 import streamlit as st
 
@@ -117,6 +117,56 @@ def _render_selectable_phase_table(
     return None
 
 
+TAB_KEYS: Tuple[str, ...] = ("all", "excess", "solar", "battery")
+
+
+def resolve_active_tab_selection(
+    tab_selections: Dict[str, Optional[Dict[str, Any]]],
+    prev_tab_selections: Dict[str, Optional[Dict[str, Any]]],
+    prev_active_tab: Optional[str],
+) -> Tuple[Optional[Dict[str, Any]], Optional[str], List[str]]:
+    """
+    Resolves a single unambiguous active phase selection across the four Event Explorer tabs.
+
+    Because Streamlit renders all `st.tabs` contents on every rerun, an older checkbox
+    in another tab (for example `solar`, which renders after `excess`) would otherwise stay
+    truthy and shadow a newly clicked row in an earlier tab. Comparing each tab's current
+    selection against `prev_tab_selections` ensures the newly clicked row wins and returns
+    any other tabs holding stale selections in `tabs_to_reset`.
+    """
+    changed_tabs = [
+        k for k in TAB_KEYS
+        if tab_selections.get(k) is not None and tab_selections.get(k) != prev_tab_selections.get(k)
+    ]
+    if changed_tabs:
+        chosen_tab = next((k for k in changed_tabs if k != prev_active_tab), changed_tabs[0])
+        chosen_sel = tab_selections[chosen_tab]
+        tabs_to_reset = [
+            k for k in TAB_KEYS
+            if k != chosen_tab and tab_selections.get(k) is not None
+        ]
+        return chosen_sel, chosen_tab, tabs_to_reset
+
+    if prev_active_tab in TAB_KEYS:
+        cur_active = tab_selections.get(prev_active_tab)
+        if cur_active is not None:
+            tabs_to_reset = [
+                k for k in TAB_KEYS
+                if k != prev_active_tab and tab_selections.get(k) is not None
+            ]
+            return cur_active, prev_active_tab, tabs_to_reset
+        if prev_tab_selections.get(prev_active_tab) is not None:
+            # Active tab selection was explicitly unchecked or filtered out.
+            return None, None, []
+
+    non_empty = [k for k in TAB_KEYS if tab_selections.get(k) is not None]
+    if non_empty:
+        chosen_tab = non_empty[0]
+        return tab_selections[chosen_tab], chosen_tab, non_empty[1:]
+
+    return None, None, []
+
+
 def _filter_component_df_by_window(df_comp: pd.DataFrame, start_dt: pd.Timestamp, end_dt: pd.Timestamp) -> pd.DataFrame:
     """Filters a component event log DataFrame by `[start_dt, end_dt]`."""
     if df_comp.empty:
@@ -141,6 +191,13 @@ def render_unified_phase_overview_fragment(sim_res) -> None:
     cfg = getattr(sim_res, "system_config", None)
     grid_lim = float(getattr(cfg, "grid_limit_kw", 0.0) or 0.0)
     cur_fp = st.session_state.get("comb_dispatch_fp")
+    if cur_fp is not None and st.session_state.get("comb_po_last_fp") != cur_fp:
+        st.session_state["comb_po_last_fp"] = cur_fp
+        st.session_state.pop("comb_po_prev_tab_sel", None)
+        st.session_state.pop("comb_po_active_tab", None)
+        st.session_state.pop("comb_overview_selected_event", None)
+        for _tk in TAB_KEYS:
+            st.session_state[f"comb_po_tbl_ver_{_tk}"] = int(st.session_state.get(f"comb_po_tbl_ver_{_tk}", 0)) + 1
 
     with st.expander("Phase Overview & Event Explorer", expanded=False, icon=":material/view_timeline:"):
         st.caption(
@@ -248,46 +305,61 @@ def render_unified_phase_overview_fragment(sim_res) -> None:
             ]
         )
 
-        selected_candidates: List[Dict[str, Any]] = []
+        def _tbl_key(tab_key: str) -> str:
+            ver = int(st.session_state.get(f"comb_po_tbl_ver_{tab_key}", 0))
+            return f"comb_po_tbl_{tab_key}_v{ver}"
+
+        tab_selections: Dict[str, Optional[Dict[str, Any]]] = {}
         with t_all:
-            sel = _render_selectable_phase_table(
-                df_unified, "all", "comb_po_tbl_all",
+            tab_selections["all"] = _render_selectable_phase_table(
+                df_unified, "all", _tbl_key("all"),
                 f"All_Phases_{d0}_{d1}.csv", "comb_po_dl_all",
                 "No phases matched the selected filters.", grid_limit_kw=grid_lim,
             )
-            if sel is not None:
-                selected_candidates.append(sel)
         with t_exc:
-            sel = _render_selectable_phase_table(
-                df_exc, "excess", "comb_po_tbl_exc",
+            tab_selections["excess"] = _render_selectable_phase_table(
+                df_exc, "excess", _tbl_key("excess"),
                 f"Grid_Excess_Phases_{d0}_{d1}.csv", "comb_po_dl_exc",
                 "No Grid Excess phases in this date range (Grid Limit met).", grid_limit_kw=grid_lim,
             )
-            if sel is not None:
-                selected_candidates.append(sel)
         with t_sol:
-            sel = _render_selectable_phase_table(
-                df_sol, "solar", "comb_po_tbl_sol",
+            tab_selections["solar"] = _render_selectable_phase_table(
+                df_sol, "solar", _tbl_key("solar"),
                 f"Solar_Phases_{d0}_{d1}.csv", "comb_po_dl_sol",
                 "No Solar phases available (enable Solar or widen the date range).",
             )
-            if sel is not None:
-                selected_candidates.append(sel)
         with t_bat:
-            sel = _render_selectable_phase_table(
-                df_bat, "battery", "comb_po_tbl_bat",
+            tab_selections["battery"] = _render_selectable_phase_table(
+                df_bat, "battery", _tbl_key("battery"),
                 f"Battery_Phases_{d0}_{d1}.csv", "comb_po_dl_bat",
                 "No Battery phases available (enable Battery or widen the date range).",
             )
-            if sel is not None:
-                selected_candidates.append(sel)
 
-        if selected_candidates:
-            active_sel: Optional[Dict[str, Any]] = selected_candidates[-1]
+        prev_tab_sel = dict(st.session_state.get("comb_po_prev_tab_sel") or {})
+        prev_active_tab = st.session_state.get("comb_po_active_tab")
+        active_sel, active_tab, tabs_to_reset = resolve_active_tab_selection(
+            tab_selections=tab_selections,
+            prev_tab_selections=prev_tab_sel,
+            prev_active_tab=prev_active_tab,
+        )
+
+        next_prev_map = dict(tab_selections)
+        if tabs_to_reset:
+            for stale_tab in tabs_to_reset:
+                st.session_state[f"comb_po_tbl_ver_{stale_tab}"] = (
+                    int(st.session_state.get(f"comb_po_tbl_ver_{stale_tab}", 0)) + 1
+                )
+                next_prev_map[stale_tab] = None
+
+        st.session_state["comb_po_prev_tab_sel"] = next_prev_map
+        st.session_state["comb_po_active_tab"] = active_tab
+        if active_sel is not None:
             st.session_state["comb_overview_selected_event"] = active_sel
         else:
-            prev_sel = st.session_state.get("comb_overview_selected_event")
-            active_sel = prev_sel if isinstance(prev_sel, dict) else None
+            st.session_state.pop("comb_overview_selected_event", None)
+
+        if tabs_to_reset:
+            st.rerun(scope="fragment")
 
         # 5. Explicit Button-Driven Diagram Inspection (No Accidental Zoom)
         st.markdown("---")
