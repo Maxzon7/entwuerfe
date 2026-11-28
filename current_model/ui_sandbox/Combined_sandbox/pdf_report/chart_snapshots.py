@@ -31,6 +31,7 @@ from ..charts.financial_overview_charts import (
     create_financial_tco_trajectory_figure,
     create_financial_waterfall_bridge_figure,
 )
+from ..charts.phase_overlay_helpers import build_grid_excess_above_limit_band
 from ..charts.scenario_comparison_charts import create_ab_15y_tco_comparison_figure
 
 
@@ -187,6 +188,31 @@ def create_peak_week_dispatch_print_figure(sim_res: CombinedSimulationResult) ->
         row=1,
         col=1,
     )
+    unmet_w = _clean(sim_res.unmet_overload_kw)
+    if np.nanmax(np.nan_to_num(unmet_w, nan=0.0)) > 0.1:
+        x_poly, y_poly = build_grid_excess_above_limit_band(
+            timestamps=ts_w,
+            grid_import_kw=np.asarray(sim_res.grid_import_kw[idx], dtype=float),
+            unmet_overload_kw=np.asarray(sim_res.unmet_overload_kw[idx], dtype=float),
+            grid_limit_kw=float(cfg.grid_limit_kw),
+            gap_mask=gap_w,
+        )
+        if x_poly:
+            fig.add_trace(
+                go.Scatter(
+                    x=x_poly,
+                    y=y_poly,
+                    name="Grid Excess (Above Limit)",
+                    line=dict(color="rgba(0,0,0,0)", width=0.0),
+                    fill="toself",
+                    fillcolor="rgba(220, 38, 38, 0.25)",
+                    hoverinfo="skip",
+                    connectgaps=False,
+                ),
+                row=1,
+                col=1,
+            )
+
     fig.add_trace(
         go.Scatter(
             x=ts_w,
@@ -235,22 +261,6 @@ def create_peak_week_dispatch_print_figure(sim_res: CombinedSimulationResult) ->
                 line=dict(color="#EA580C", width=1.5),
                 fill="tozeroy",
                 fillcolor="rgba(234, 88, 12, 0.18)",
-                connectgaps=False,
-            ),
-            row=1,
-            col=1,
-        )
-
-    unmet_w = _clean(sim_res.unmet_overload_kw)
-    if np.nanmax(np.nan_to_num(unmet_w, nan=0.0)) > 0.1:
-        fig.add_trace(
-            go.Scatter(
-                x=ts_w,
-                y=unmet_w,
-                name="Remaining Overload (kW)",
-                line=dict(color="#DC2626", width=1.4),
-                fill="tozeroy",
-                fillcolor="rgba(220, 38, 38, 0.20)",
                 connectgaps=False,
             ),
             row=1,

@@ -167,7 +167,7 @@ def _render_master_dispatch_chart_fragment(sim_res) -> None:
         hdr1, hdr2 = st.columns([3.5, 1.3])
         with hdr1:
             st.markdown("#### :material/monitoring: Power Flow & Battery Level")
-            st.caption("Zoom or select a timeframe to inspect power flows and battery charge.")
+            st.caption("Zoom, select a timeframe, or click dimmed legend entries (e.g. Grid Excess (kW)) to toggle optional layers.")
         with hdr2:
             st.write("")
             _render_excel_export_fragment(sim_res)

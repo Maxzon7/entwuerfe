@@ -25,7 +25,9 @@ from .phase_overlay_helpers import (
     _mask_gap_for_webgl_fill,
     _resolve_colors,
     build_bess_phase_label_traces,
+    build_grid_excess_above_limit_band,
     build_grid_excess_label_traces,
+    build_grid_import_excess_hover_suffix,
     build_solar_direct_label_traces,
     build_solar_production_label_traces,
 )
@@ -220,15 +222,18 @@ def create_combined_dispatch_soc_figure(
         + sim_res.bess_charge_gen_kw,
         dtype=np.float32,
     )
-    p_unmet = np.asarray(sim_res.unmet_overload_kw, dtype=np.float32)
+    p_unmet_raw = np.asarray(sim_res.unmet_overload_kw, dtype=np.float32)
+    p_unmet = p_unmet_raw
     p_gen_out = np.asarray(sim_res.gen_output_kw, dtype=np.float32)
-    p_grid_imp = np.asarray(sim_res.grid_import_kw, dtype=np.float32)
+    p_grid_imp_raw = np.asarray(sim_res.grid_import_kw, dtype=np.float32)
+    p_grid_imp = p_grid_imp_raw
     soc_pct = np.asarray(sim_res.bess_soc_pct, dtype=np.float32)
     soc_kwh = np.asarray(sim_res.bess_energy_kwh, dtype=np.float32)
     gen_active_pct = np.where(sim_res.gen_running_mask, np.float32(100.0), np.float32(0.0))
 
     # Mask measurement data gaps so Plotly leaves intervals blank without WebGL fill polygons
     is_gap = getattr(sim_res, "is_gap", None)
+    gap_b: Optional[np.ndarray] = None
     if is_gap is not None and np.any(is_gap):
         gap_b = np.asarray(is_gap, dtype=bool)
         p_load = np.where(gap_b, np.nan, p_load)
@@ -247,6 +252,18 @@ def create_combined_dispatch_soc_figure(
     cfg = sim_res.system_config
     rules = sim_res.rules_config
     c = _resolve_colors(color_overrides)
+
+    has_grid_excess = p_unmet.size > 0 and float(np.nanmax(np.nan_to_num(p_unmet, nan=0.0))) > 0.05
+    exc_phase = (
+        extract_grid_excess_phase_events(sim_res, merge_gap_steps=merge_excess_gap_steps)
+        if has_grid_excess
+        else None
+    )
+    grid_imp_hover_suffix = (
+        build_grid_import_excess_hover_suffix(p_unmet_raw, exc_phase.excess_hover_suffix)
+        if exc_phase is not None
+        else [""] * len(ts)
+    )
 
     fig = make_subplots(
         rows=2,
@@ -277,16 +294,37 @@ def create_combined_dispatch_soc_figure(
         col=1,
     )
 
-    # 2. Grid Import
+    # 2a. Shaded Grid Excess Above Limit (default active SVG polygon fill directly under Grid Import)
+    if has_grid_excess:
+        x_poly, y_poly = build_grid_excess_above_limit_band(
+            timestamps=ts,
+            grid_import_kw=p_grid_imp_raw,
+            unmet_overload_kw=p_unmet_raw,
+            grid_limit_kw=float(cfg.grid_limit_kw),
+            gap_mask=gap_b,
+        )
+        if x_poly:
+            fig.add_trace(
+                go.Scatter(
+                    x=x_poly, y=y_poly, mode="lines", name="Grid Excess (Above Limit)",
+                    connectgaps=False, line=dict(color="rgba(0,0,0,0)", width=0.0),
+                    fill="toself", fillcolor=_hex_to_rgba(c["grid_excess"], 0.45),
+                    hoverinfo="skip",
+                ),
+                row=1, col=1,
+            )
+
+    # 2b. Grid Import
     fig.add_trace(
         go.Scattergl(
             x=ts,
             y=p_grid_imp,
+            text=grid_imp_hover_suffix,
             mode="lines",
             name="Grid Import (kW)",
             connectgaps=False,
             line=dict(color=c["grid_import"], width=1.4),
-            hovertemplate="Grid: <b>%{y:,.1f} kW</b><extra></extra>",
+            hovertemplate="Grid: <b>%{y:,.1f} kW</b>%{text}<extra></extra>",
         ),
         row=1,
         col=1,
@@ -383,20 +421,23 @@ def create_combined_dispatch_soc_figure(
             col=1,
         )
 
-    # 6. Grid Excess (highlighted in red)
-    if float(np.nanmax(p_unmet)) > 0.05:
-        exc_phase = extract_grid_excess_phase_events(sim_res, merge_gap_steps=merge_excess_gap_steps)
+    # 6. Separate Zero-Based Grid Excess Curve (hidden by default; click legend to show) & Peak Labels
+    if exc_phase is not None:
         fig.add_trace(
             go.Scattergl(
                 x=ts, y=p_unmet, text=exc_phase.excess_hover_suffix, mode="lines",
-                name="Grid Excess (kW)", connectgaps=False,
+                name="Grid Excess (kW)", connectgaps=False, visible="legendonly",
                 line=dict(color=c["grid_excess"], width=1.8), fill="tozeroy",
                 fillcolor=_hex_to_rgba(c["grid_excess"], 0.45),
                 hovertemplate="Grid Excess: <b>%{y:,.1f} kW</b>%{text}<extra></extra>",
             ),
             row=1, col=1,
         )
-        for lbl_tr in build_grid_excess_label_traces(exc_phase, show_phase_labels=show_phase_labels):
+        for lbl_tr in build_grid_excess_label_traces(
+            exc_phase,
+            show_phase_labels=show_phase_labels,
+            y_offset_kw=float(cfg.grid_limit_kw),
+        ):
             fig.add_trace(lbl_tr, row=1, col=1)
 
     # 7. Red dashed Grid Limit horizontal line with top-left annotation (BESS Standard)

@@ -27,6 +27,8 @@ from .phase_overlay_helpers import (
     _hex_to_rgba,
     _mask_gap_for_webgl_fill,
     _resolve_colors,
+    build_grid_excess_above_limit_band,
+    build_grid_import_excess_hover_suffix,
 )
 
 _PHASE_COLOR_KEY: Dict[str, str] = {
@@ -123,7 +125,8 @@ def create_phase_focus_preview_figure(
 
     ts_sl = ts[mask]
     p_load = np.asarray(sim_res.load_kw, dtype=np.float32)[mask]
-    p_grid = np.asarray(sim_res.grid_import_kw, dtype=np.float32)[mask]
+    p_grid_raw = np.asarray(sim_res.grid_import_kw, dtype=np.float32)[mask]
+    p_grid = p_grid_raw
     p_sol_dir = np.asarray(sim_res.solar_direct_kw, dtype=np.float32)[mask]
     p_bess_dis = np.asarray(sim_res.bess_discharge_kw, dtype=np.float32)[mask]
     p_bess_chg = np.asarray(
@@ -131,10 +134,12 @@ def create_phase_focus_preview_figure(
         dtype=np.float32,
     )[mask]
     p_gen = np.asarray(sim_res.gen_output_kw, dtype=np.float32)[mask]
-    p_unmet = np.asarray(sim_res.unmet_overload_kw, dtype=np.float32)[mask]
+    p_unmet_raw = np.asarray(sim_res.unmet_overload_kw, dtype=np.float32)[mask]
+    p_unmet = p_unmet_raw
     soc_pct = np.asarray(sim_res.bess_soc_pct, dtype=np.float32)[mask]
 
     is_gap = getattr(sim_res, "is_gap", None)
+    gap_sl: Optional[np.ndarray] = None
     if is_gap is not None and len(is_gap) == len(ts):
         gap_sl = np.asarray(is_gap, dtype=bool)[mask]
         if np.any(gap_sl):
@@ -175,11 +180,32 @@ def create_phase_focus_preview_figure(
         ),
         **r1,
     )
+    has_excess = p_unmet.size > 0 and float(np.nanmax(np.nan_to_num(p_unmet, nan=0.0))) > 0.05
+    if has_excess:
+        x_poly, y_poly = build_grid_excess_above_limit_band(
+            timestamps=ts_sl,
+            grid_import_kw=p_grid_raw,
+            unmet_overload_kw=p_unmet_raw,
+            grid_limit_kw=float(cfg.grid_limit_kw),
+            gap_mask=gap_sl,
+        )
+        if x_poly:
+            fig.add_trace(
+                go.Scatter(
+                    x=x_poly, y=y_poly, mode="lines", name="Grid Excess (Above Limit)",
+                    connectgaps=False, line=dict(color="rgba(0,0,0,0)", width=0.0),
+                    fill="toself", fillcolor=_hex_to_rgba(c["grid_excess"], 0.45),
+                    hoverinfo="skip",
+                ),
+                **r1,
+            )
+
+    grid_hover_sfx = build_grid_import_excess_hover_suffix(p_unmet_raw, [])
     fig.add_trace(
         go.Scatter(
-            x=ts_sl, y=p_grid, mode="lines", name="Grid Import (kW)",
+            x=ts_sl, y=p_grid, text=grid_hover_sfx, mode="lines", name="Grid Import (kW)",
             line=dict(color=c["grid_import"], width=1.5),
-            hovertemplate="Grid: <b>%{y:,.1f} kW</b><extra></extra>",
+            hovertemplate="Grid: <b>%{y:,.1f} kW</b>%{text}<extra></extra>",
         ),
         **r1,
     )
@@ -232,10 +258,10 @@ def create_phase_focus_preview_figure(
             ),
             **r1,
         )
-    if float(np.nanmax(p_unmet)) > 0.05:
+    if has_excess:
         fig.add_trace(
             go.Scatter(
-                x=ts_sl, y=p_unmet, mode="lines", name="Grid Excess (kW)",
+                x=ts_sl, y=p_unmet, mode="lines", name="Grid Excess (kW)", visible="legendonly",
                 line=dict(color=c["grid_excess"], width=1.8),
                 fill="tozeroy", fillcolor=_hex_to_rgba(c["grid_excess"], 0.45),
                 hovertemplate="Grid Excess: <b>%{y:,.1f} kW</b><extra></extra>",

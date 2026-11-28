@@ -3074,10 +3074,29 @@ class TestCombinedSandbox(unittest.TestCase):
         self.assertAlmostEqual(win["peak_excess_kw"], 60.0, places=2)
         self.assertAlmostEqual(win["excess_hours"], 1.0, places=2)
 
-        # 4. Integrated dispatch chart Grid Excess hover suffix & legend-toggleable peak labels
+        # 4. Integrated dispatch chart Grid Excess above-limit fill, optional zero-based trace & peak labels
         fig_default = create_combined_dispatch_soc_figure(sim_res, timeframe="7D")
         tr_map = {t.name: t for t in fig_default.data}
+
+        above_tr = tr_map["Grid Excess (Above Limit)"]
+        self.assertEqual(above_tr.type, "scatter")
+        self.assertEqual(above_tr.fill, "toself")
+        self.assertIn(above_tr.visible, (None, True))
+        y_vals = [float(v) for v in above_tr.y if v is not None]
+        self.assertGreater(len(y_vals), 0)
+        self.assertGreaterEqual(min(y_vals), cfg.grid_limit_kw - 1e-3)
+        self.assertGreater(max(y_vals), cfg.grid_limit_kw + 10.0)
+
+        # Render via Chromium/Kaleido to confirm red pixels are visually painted above Grid Limit
+        import io as _io
+        from PIL import Image as _Image
+        png_buf = fig_default.to_image(format="png", width=700, height=400)
+        rgb_arr = np.array(_Image.open(_io.BytesIO(png_buf)).convert("RGB"))
+        red_fill_pixels = int(np.sum((rgb_arr[:, :, 0] > 110) & (rgb_arr[:, :, 1] < 70) & (rgb_arr[:, :, 2] < 75)))
+        self.assertGreater(red_fill_pixels, 800)
+
         exc_tr = tr_map["Grid Excess (kW)"]
+        self.assertEqual(exc_tr.visible, "legendonly")
         self.assertIn("%{text}", exc_tr.hovertemplate)
         peak_exc_idx = int(np.argmax(sim_res.unmet_overload_kw))
         zero_exc_indices = np.where(sim_res.unmet_overload_kw == 0.0)[0]
@@ -3086,9 +3105,17 @@ class TestCombinedSandbox(unittest.TestCase):
         if len(zero_exc_indices) > 0:
             self.assertEqual(exc_tr.text[int(zero_exc_indices[0])], "")
 
+        grid_tr = tr_map["Grid Import (kW)"]
+        self.assertIn("%{text}", grid_tr.hovertemplate)
+        self.assertIn("Excess:", grid_tr.text[peak_exc_idx])
+        self.assertIn("Phase:", grid_tr.text[peak_exc_idx])
+        if len(zero_exc_indices) > 0:
+            self.assertEqual(grid_tr.text[int(zero_exc_indices[0])], "")
+
         lbl_traces = [t for t in fig_default.data if t.name == "Grid Excess Phase (kWh)"]
         self.assertEqual(len(lbl_traces), 1)
         self.assertEqual(lbl_traces[0].visible, "legendonly")
+        self.assertGreater(max(lbl_traces[0].y), cfg.grid_limit_kw)
 
         fig_on = create_combined_dispatch_soc_figure(sim_res, timeframe="7D", show_phase_labels=True)
         lbl_on = [t for t in fig_on.data if t.name == "Grid Excess Phase (kWh)"]
@@ -3263,6 +3290,10 @@ class TestCombinedSandbox(unittest.TestCase):
         self.assertGreater(len(fig_prev.data), 2)
         self.assertLess(len(fig_prev.data[0].x), 500)
         self.assertGreaterEqual(len(fig_prev.layout.shapes), 1)
+        prev_map = {t.name: t for t in fig_prev.data}
+        self.assertIn("Grid Excess (Above Limit)", prev_map)
+        self.assertIn(prev_map["Grid Excess (Above Limit)"].visible, (None, True))
+        self.assertEqual(prev_map["Grid Excess (kW)"].visible, "legendonly")
 
         fig_master = create_combined_dispatch_soc_figure(
             sim_res,
