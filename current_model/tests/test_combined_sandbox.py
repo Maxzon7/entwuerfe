@@ -3337,6 +3337,9 @@ class TestCombinedSandbox(unittest.TestCase):
         self.assertIn("Show Selected Phase in Overview", ui_src)
         self.assertIn("Zoom Main Chart to Selected Phase", ui_src)
         self.assertIn("Reset Main Chart Zoom", ui_src)
+        self.assertIn('title="Overload Eliminated"', ui_src)
+        self.assertIn("kWh left", ui_src)
+        self.assertIn("% eliminated", ui_src)
 
     def test_lazy_optional_export_imports_and_entrypoint_requirements(self):
         """Verifies Excel/PDF exporters import lazily without crashing startup and requirements.txt is present."""

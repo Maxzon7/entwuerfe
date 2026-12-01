@@ -278,15 +278,16 @@ def render_level3_permanent_master_output(sim_res) -> None:
         )
 
     with mk2:
+        is_zero_overload = (kpis.remaining_overload_hours == 0.0 and kpis.remaining_overload_kwh <= 0.05)
         render_kpi_card(
-            title="Remaining Overload",
-            value=f"{fmt_num(kpis.remaining_overload_hours, 1)} hrs | {fmt_num(kpis.remaining_overload_kwh, 0)} kWh",
+            title="Overload Eliminated",
+            value=f"{fmt_num(100.0 if is_zero_overload else kpis.overload_eliminated_pct, 1)}% eliminated",
             subtext=(
-                f"{fmt_num(0.0, 1)} hrs remaining (Before: {fmt_num(kpis.baseline_overload_hours, 1)} hrs)"
-                if kpis.remaining_overload_hours == 0.0
-                else f"{fmt_num(kpis.overload_eliminated_pct, 1)}% of {fmt_num(kpis.baseline_overload_hours, 1)} hrs eliminated"
+                f"{fmt_num(kpis.remaining_overload_hours, 1)} hrs | "
+                f"{fmt_num(kpis.remaining_overload_kwh, 0)} kWh left "
+                f"(Before: {fmt_num(kpis.baseline_overload_hours, 1)} hrs)"
             ),
-            status="ok" if kpis.remaining_overload_hours == 0.0 else "alert",
+            status="ok" if is_zero_overload else "alert",
         )
 
     with mk3:
