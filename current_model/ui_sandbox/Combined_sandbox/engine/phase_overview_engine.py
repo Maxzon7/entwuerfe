@@ -33,11 +33,11 @@ PHASE_TYPE_ORDER: Tuple[str, ...] = (
 
 PHASE_SUMMARY_COLUMNS: List[str] = [
     "Phase Type",
-    "Events (#)",
+    "Phases (#)",
     "Total Energy (kWh)",
     "Total Duration (h)",
     "Avg Phase (kWh)",
-    "Largest Event (kWh)",
+    "Largest Phase (kWh)",
     "Peak Power (kW)",
 ]
 
@@ -192,11 +192,11 @@ def build_phase_summary_table(
         summary_rows.append(
             {
                 "Phase Type": p_type,
-                "Events (#)": cnt,
+                "Phases (#)": cnt,
                 "Total Energy (kWh)": tot_kwh,
                 "Total Duration (h)": tot_h,
                 "Avg Phase (kWh)": avg_kwh,
-                "Largest Event (kWh)": max_kwh,
+                "Largest Phase (kWh)": max_kwh,
                 "Peak Power (kW)": peak_kw,
             }
         )

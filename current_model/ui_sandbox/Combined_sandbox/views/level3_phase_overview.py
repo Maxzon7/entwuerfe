@@ -199,7 +199,7 @@ def render_unified_phase_overview_fragment(sim_res) -> None:
         for _tk in TAB_KEYS:
             st.session_state[f"comb_po_tbl_ver_{_tk}"] = int(st.session_state.get(f"comb_po_tbl_ver_{_tk}", 0)) + 1
 
-    with st.expander("Phase Overview & Event Explorer", expanded=False, icon=":material/view_timeline:"):
+    with st.expander("Phase Overview & Explorer", expanded=False, icon=":material/view_timeline:"):
         st.caption(
             "Inspect all Grid Excess, Solar, and Battery phases in one place without searching the full-year chart. "
             "Select any row and click a button below to preview it here or zoom the main chart."

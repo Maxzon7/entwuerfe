@@ -23,6 +23,9 @@ from .phase_focus_charts import (
     apply_phase_focus_highlight,
     create_phase_focus_preview_figure,
 )
+from .bess_coverage_charts import (
+    create_battery_coverage_figure,
+)
 from .financial_overview_charts import (
     create_financial_cost_comparison_figure,
     create_financial_tco_trajectory_figure,

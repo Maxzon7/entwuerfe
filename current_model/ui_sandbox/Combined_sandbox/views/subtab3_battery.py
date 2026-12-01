@@ -2,7 +2,7 @@
 Subtab 3: Battery Storage (BESS) view (Dual-Sizing reference fragment, modular sizing form & bottleneck check).
 """
 
-from typing import List, Optional
+from typing import Any, List, Optional
 import numpy as np
 import streamlit as st
 
@@ -15,7 +15,10 @@ from .state_and_helpers import (
     CombinedSystemConfig,
     InteractionRulesConfig,
     DualBatterySizingResult,
+    BatteryCoverageCurveResult,
     compute_dual_battery_sizing,
+    compute_battery_coverage_curve,
+    create_battery_coverage_figure,
     refresh_bottleneck_table_configured_status,
     determine_smart_modular_units,
     _load_fingerprint,
@@ -51,8 +54,18 @@ def _sync_bess_include_gen_from_b3() -> None:
         st.session_state["comb_cached_dual_bess"] = pair[1] if use_gen else pair[0]
 
 
+def _set_cov_tradeoff_callback(target_cov: float) -> None:
+    """Updates coverage-tradeoff slider state prior to widget instantiation."""
+    st.session_state["comb_bess_cov_tradeoff_slider"] = float(target_cov)
+
+
 @st.fragment
-def _render_battery_reference_fragment(dual_bess: DualBatterySizingResult, is_active: bool) -> None:
+def _render_battery_reference_fragment(
+    dual_bess: DualBatterySizingResult,
+    is_active: bool,
+    load_series: Optional[LoadSeries2025] = None,
+    bess_sizing_fp: Any = None,
+) -> None:
     """Renders the interactive Battery Size Recommendation box inside an isolated fragment."""
     st.markdown("##### :material/battery_charging_full: 1. Recommended Battery Size")
     st.caption(
@@ -183,50 +196,227 @@ def _render_battery_reference_fragment(dual_bess: DualBatterySizingResult, is_ac
     )
     st.markdown(bess_table_html, unsafe_allow_html=True)
 
-    # Quick Apply Buttons (100%, 80%, 50% capacity while keeping 100% required discharge power kW)
+    # Cached Coverage-vs-Capacity curve shared by Quick-Apply buttons and the explorer below
+    cov_res: Optional[BatteryCoverageCurveResult] = None
+    if load_series is not None and cur_sys_ref is not None and cur_rules_ref is not None:
+        cov_fp = (
+            "0pct_v2",
+            bess_sizing_fp,
+            bool(is_sa),
+            bool(include_gen),
+            round(float(req_power), 1),
+            round(float(req_gross), 1),
+        )
+        cached_cov = st.session_state.get("comb_cached_bess_cov_curve")
+        needs_recompute = (
+            st.session_state.get("comb_bess_cov_fp") != cov_fp
+            or cached_cov is None
+            or (
+                getattr(cached_cov, "has_exceedance", False)
+                and (
+                    not getattr(cached_cov, "points", None)
+                    or float(cached_cov.points[0].coverage_pct) > 0.1
+                )
+            )
+        )
+        if needs_recompute:
+            cov_res = compute_battery_coverage_curve(
+                load_kw=load_series.power_kw,
+                timestamps=load_series.timestamps,
+                system_cfg=cur_sys_ref,
+                rules_cfg=cur_rules_ref,
+                fixed_power_kw=req_power,
+                full_100_gross_kwh=req_gross,
+                standalone_mode=is_sa,
+                include_generator=include_gen,
+                is_gap=getattr(load_series, "is_gap", None),
+            )
+            st.session_state["comb_cached_bess_cov_curve"] = cov_res
+            st.session_state["comb_bess_cov_fp"] = cov_fp
+        else:
+            cov_res = cached_cov
+
+    # Coverage-based Quick-Apply Buttons (all keep 100% Max Peak Power kW fixed)
     coupled_scope = (
         "With Solar + Generator"
         if include_gen
         else "With Solar (Without Generator)"
     )
-    st.caption(
-        f"**Quick Size ({'Battery Alone' if is_sa else coupled_scope}):** "
-        "80% / 50% shrinks the battery kWh for lower cost while keeping 100% peak power kW (rare long peaks may need Generator backup)."
-    )
-    q_col1, q_col2, q_col3 = st.columns(3)
-    with q_col1:
+    scope_label = "Battery Alone" if is_sa else coupled_scope
+    if cov_res is not None and cov_res.has_exceedance:
+        sweet_cov = float(cov_res.sweet_spot_coverage_pct)
+        sweet_pt = cov_res.interpolate(sweet_cov)
+        alt_cov = 90.0 if abs(sweet_cov - 95.0) < 0.5 else 95.0
+        alt_pt = cov_res.interpolate(alt_cov)
+        st.caption(
+            f"**Quick Apply ({scope_label} | All keep 100% Peak Power {req_power:,.1f} kW):** "
+            f"Compare 100% Zero-Overload against the cost-optimal Sweet Spot "
+            f"(**{sweet_cov:.0f}% overload covered**, **-{sweet_pt.capacity_saved_pct:.0f}% battery size**) "
+            f"or {alt_cov:.0f}% coverage — or fine-tune any target below."
+        )
+        q_col1, q_col2, q_col3 = st.columns(3)
+        with q_col1:
+            if st.button(
+                f"Apply 100% Zero-Overload ({req_gross:,.0f} kWh / {req_power:,.1f} kW)",
+                icon=":material/bolt:",
+                type="primary",
+                use_container_width=True,
+                disabled=not is_active,
+                key="comb_bess_btn_apply_100",
+            ):
+                st.session_state["comb_bess_cov_tradeoff_slider"] = 100.0
+                _apply_bess_quick_size(req_gross, req_power)
+                st.rerun()
+        with q_col2:
+            if st.button(
+                f"Apply Sweet Spot — {sweet_cov:.0f}% Covered ({sweet_pt.gross_kwh:,.0f} kWh / {req_power:,.1f} kW)",
+                icon=":material/auto_awesome:",
+                use_container_width=True,
+                disabled=not is_active,
+                key="comb_bess_btn_apply_sweet_spot",
+            ):
+                st.session_state["comb_bess_cov_tradeoff_slider"] = float(sweet_cov)
+                _apply_bess_quick_size(sweet_pt.gross_kwh, req_power)
+                st.rerun()
+        with q_col3:
+            if st.button(
+                f"Apply {alt_cov:.0f}% Covered ({alt_pt.gross_kwh:,.0f} kWh / {req_power:,.1f} kW)",
+                use_container_width=True,
+                disabled=not is_active,
+                key="comb_bess_btn_apply_high_cov",
+            ):
+                st.session_state["comb_bess_cov_tradeoff_slider"] = float(alt_cov)
+                _apply_bess_quick_size(alt_pt.gross_kwh, req_power)
+                st.rerun()
+    else:
         if st.button(
             f"Apply 100% Zero-Overload ({req_gross:,.0f} kWh / {req_power:,.1f} kW)",
             icon=":material/bolt:",
             type="primary",
             use_container_width=True,
-            disabled=not is_active,
+            disabled=(not is_active or req_gross <= 0.05),
             key="comb_bess_btn_apply_100",
         ):
             _apply_bess_quick_size(req_gross, req_power)
             st.rerun()
-    with q_col2:
-        q80_kwh = round(req_gross * 0.80, 1)
-        q80_kw = float(req_power)
-        if st.button(
-            f"Apply 80% Compact ({q80_kwh:,.0f} kWh / {q80_kw:,.1f} kW)",
-            use_container_width=True,
-            disabled=not is_active,
-            key="comb_bess_btn_apply_80",
+
+    if cov_res is not None:
+        with st.expander(
+            "Smart Battery Sizing (Coverage vs. Capacity Tradeoff)",
+            expanded=False,
+            icon=":material/ssid_chart:",
         ):
-            _apply_bess_quick_size(q80_kwh, q80_kw)
-            st.rerun()
-    with q_col3:
-        q50_kwh = round(req_gross * 0.50, 1)
-        q50_kw = float(req_power)
-        if st.button(
-            f"Apply 50% Peak Shaver ({q50_kwh:,.0f} kWh / {q50_kw:,.1f} kW)",
-            use_container_width=True,
-            disabled=not is_active,
-            key="comb_bess_btn_apply_50",
-        ):
-            _apply_bess_quick_size(q50_kwh, q50_kw)
-            st.rerun()
+            st.caption(
+                f"Inverter Power stays fixed at 100% Max Peak (**{req_power:,.1f} kW**) across all coverage levels "
+                "— only battery storage capacity (kWh) varies along the coverage curve."
+            )
+
+            if not cov_res.has_exceedance:
+                st.info(
+                    "No grid overload detected for the active configuration — no additional peak-shaving battery capacity required."
+                )
+            else:
+                if "comb_bess_cov_tradeoff_slider" not in st.session_state:
+                    st.session_state["comb_bess_cov_tradeoff_slider"] = float(
+                        round(cov_res.sweet_spot_coverage_pct)
+                    )
+
+                p_ctrl, p_verdict = st.columns([1.25, 1.0])
+                with p_ctrl:
+                    st.markdown("**Quick Target Coverage:**")
+                    qp1, qp2, qp3, qp4, qp5 = st.columns([1, 1, 1, 1, 1.35])
+                    qp1.button(
+                        "80%",
+                        use_container_width=True,
+                        key="comb_bess_cov_q80",
+                        on_click=_set_cov_tradeoff_callback,
+                        args=(80.0,),
+                    )
+                    qp2.button(
+                        "85%",
+                        use_container_width=True,
+                        key="comb_bess_cov_q85",
+                        on_click=_set_cov_tradeoff_callback,
+                        args=(85.0,),
+                    )
+                    qp3.button(
+                        "90%",
+                        use_container_width=True,
+                        key="comb_bess_cov_q90",
+                        on_click=_set_cov_tradeoff_callback,
+                        args=(90.0,),
+                    )
+                    qp4.button(
+                        "95%",
+                        use_container_width=True,
+                        key="comb_bess_cov_q95",
+                        on_click=_set_cov_tradeoff_callback,
+                        args=(95.0,),
+                    )
+                    qp5.button(
+                        f"Sweet Spot ({cov_res.sweet_spot_coverage_pct:.0f}%)",
+                        icon=":material/auto_awesome:",
+                        use_container_width=True,
+                        key="comb_bess_cov_qsweet",
+                        on_click=_set_cov_tradeoff_callback,
+                        args=(float(cov_res.sweet_spot_coverage_pct),),
+                    )
+                    selected_cov = st.slider(
+                        "Target Overload Energy Coverage (%)",
+                        min_value=0.0,
+                        max_value=100.0,
+                        step=1.0,
+                        key="comb_bess_cov_tradeoff_slider",
+                    )
+
+                sel_pt = cov_res.interpolate(selected_cov)
+
+                with p_verdict:
+                    st.markdown("**Smart Sizing Verdict:**")
+                    vk1, vk2, vk3 = st.columns(3)
+                    with vk1:
+                        st.metric(
+                            "Battery Size",
+                            f"{sel_pt.gross_kwh:,.0f} kWh",
+                            delta=f"{sel_pt.power_kw:,.1f} kW peak",
+                            delta_color="off",
+                        )
+                    with vk2:
+                        st.metric(
+                            "Capacity Saved",
+                            f"-{sel_pt.capacity_saved_pct:.1f}%",
+                            delta="vs. 100% size",
+                            delta_color="normal",
+                        )
+                    with vk3:
+                        st.metric(
+                            "Remaining Overload",
+                            f"{sel_pt.residual_overload_kwh:,.0f} kWh",
+                            delta=f"{sel_pt.residual_overload_hours:,.1f} hrs/yr left",
+                            delta_color="inverse",
+                        )
+                    if st.button(
+                        f"Apply {selected_cov:.0f}% Coverage Size ({sel_pt.gross_kwh:,.0f} kWh / {sel_pt.power_kw:,.1f} kW)",
+                        icon=":material/check:",
+                        type="primary",
+                        use_container_width=True,
+                        disabled=not is_active,
+                        key="comb_bess_btn_apply_cov_tradeoff",
+                    ):
+                        _apply_bess_quick_size(sel_pt.gross_kwh, sel_pt.power_kw)
+                        st.rerun()
+
+                if sel_pt.c_rate > 1.0:
+                    st.caption(
+                        f":material/info: Note: At {selected_cov:.0f}% coverage with fixed 100% peak power "
+                        f"({sel_pt.power_kw:,.1f} kW), the resulting C-rate is **{sel_pt.c_rate:.2f} C**. "
+                        "Verify battery cell continuous C-rate suitability or select higher coverage."
+                    )
+
+                fig_cov = create_battery_coverage_figure(cov_res, selected_coverage_pct=selected_cov)
+                st.plotly_chart(fig_cov, use_container_width=True, key="comb_bess_cov_tradeoff_chart")
+
+                st.dataframe(cov_res.summary_table_df, use_container_width=True, hide_index=True)
 
 
 def render_subtab3_battery(load_series: LoadSeries2025) -> None:
@@ -315,7 +505,12 @@ def render_subtab3_battery(load_series: LoadSeries2025) -> None:
 
     # Block 1: Minimum Required Battery Sizing Reference Box
     with st.container(border=True):
-        _render_battery_reference_fragment(dual_bess=dual_bess, is_active=is_active)
+        _render_battery_reference_fragment(
+            dual_bess=dual_bess,
+            is_active=is_active,
+            load_series=load_series,
+            bess_sizing_fp=bess_sizing_fp,
+        )
 
     # Block 2: Battery Hardware & Operating Limits Form
     pending_bess_sync = st.session_state.pop("comb_pending_bess_widget_sync", None)

@@ -3124,7 +3124,7 @@ class TestCombinedSandbox(unittest.TestCase):
         # 5. UI source verification for Level 3 fragment, CSV inspector cleanup, and Solar wording clarification
         ui_src = self._read_combined_ui_source()
         self.assertIn("@st.fragment\ndef render_unified_phase_overview_fragment", ui_src)
-        self.assertIn("Phase Overview & Event Explorer", ui_src)
+        self.assertIn("Phase Overview & Explorer", ui_src)
         self.assertIn("Annual Production vs. Demand", ui_src)
         self.assertNotIn("Covers of Your Consumption", ui_src)
         self.assertNotIn("Covers of Demand", ui_src)
@@ -3232,7 +3232,8 @@ class TestCombinedSandbox(unittest.TestCase):
         for p_type in ("Grid Excess", "Solar Production", "Battery Discharge", "Battery Charge"):
             sum_row = overview.summary_df[overview.summary_df["Phase Type"] == p_type].iloc[0]
             sub_df = overview.unified_events_df[overview.unified_events_df["Type"] == p_type]
-            self.assertEqual(int(sum_row["Events (#)"]), len(sub_df))
+            self.assertEqual(int(sum_row["Phases (#)"]), len(sub_df))
+            self.assertIn("Largest Phase (kWh)", overview.summary_df.columns)
             self.assertAlmostEqual(
                 float(sum_row["Total Energy (kWh)"]),
                 float(sub_df["Energy (kWh)"].sum()),
@@ -3372,6 +3373,100 @@ class TestCombinedSandbox(unittest.TestCase):
             for k in (ex_name, pdf_builder, pdf_pkg):
                 sys.modules.pop(k, None)
             sys.modules.update(saved_mods)
+
+    def test_bess_coverage_tradeoff_fixed_peak_power_and_chart(self):
+        """Verifies Smart Coverage BESS sizing keeps 100% peak power fixed across all coverage levels, chart rendering, and Subtab 3 expander."""
+        import ast
+        from current_model.ui_sandbox.Combined_sandbox.combined_sandbox_engine import (
+            CombinedSystemConfig,
+            InteractionRulesConfig,
+            compute_battery_coverage_curve,
+            compute_dual_battery_sizing,
+        )
+        from current_model.ui_sandbox.Combined_sandbox.combined_charts import (
+            create_battery_coverage_figure,
+        )
+
+        # 1. Pure-Python isolation check (zero Streamlit imports in engine/bess_coverage_tradeoff.py)
+        cov_eng_path = os.path.abspath(
+            os.path.join(
+                os.path.dirname(__file__),
+                "..",
+                "ui_sandbox",
+                "Combined_sandbox",
+                "engine",
+                "bess_coverage_tradeoff.py",
+            )
+        )
+        with open(cov_eng_path, "r", encoding="utf-8") as f:
+            cov_tree = ast.parse(f.read(), filename=cov_eng_path)
+        for node in ast.walk(cov_tree):
+            if isinstance(node, ast.Import):
+                for alias in node.names:
+                    self.assertNotIn("streamlit", alias.name)
+            elif isinstance(node, ast.ImportFrom) and node.module:
+                self.assertNotIn("streamlit", node.module)
+
+        cfg = CombinedSystemConfig(
+            enable_grid=True,
+            grid_limit_kw=150.0,
+            enable_solar=True,
+            target_consumption_share_pct=30.0,
+            enable_battery=True,
+            enable_generator=False,
+        )
+        rules = InteractionRulesConfig()
+        dual = compute_dual_battery_sizing(
+            load_kw=self.load_series.power_kw,
+            system_cfg=cfg,
+            rules_cfg=rules,
+            is_gap=getattr(self.load_series, "is_gap", None),
+        )
+        cov_res = compute_battery_coverage_curve(
+            load_kw=self.load_series.power_kw,
+            timestamps=self.load_series.timestamps,
+            system_cfg=cfg,
+            rules_cfg=rules,
+            fixed_power_kw=dual.coupled_100_kw,
+            full_100_gross_kwh=dual.coupled_100_kwh,
+            standalone_mode=False,
+            include_generator=False,
+            is_gap=getattr(self.load_series, "is_gap", None),
+        )
+        self.assertTrue(cov_res.has_exceedance)
+        self.assertEqual(len(cov_res.summary_table_df), 5)
+        self.assertGreaterEqual(cov_res.sweet_spot_coverage_pct, 50.0)
+        self.assertLessEqual(cov_res.sweet_spot_coverage_pct, 95.0)
+
+        expected_kw = round(float(dual.coupled_100_kw), 1)
+        for pt in cov_res.points:
+            self.assertEqual(pt.power_kw, expected_kw)
+
+        p0 = cov_res.interpolate(0.0)
+        p25 = cov_res.interpolate(25.0)
+        p50 = cov_res.interpolate(50.0)
+        p80 = cov_res.interpolate(80.0)
+        p90 = cov_res.interpolate(90.0)
+        p100 = cov_res.interpolate(100.0)
+        self.assertEqual(p0.gross_kwh, 0.0)
+        for interp_pt in (p0, p25, p50, p80, p90, p100):
+            self.assertEqual(interp_pt.power_kw, expected_kw)
+        self.assertLessEqual(p0.gross_kwh, p25.gross_kwh)
+        self.assertLessEqual(p25.gross_kwh, p50.gross_kwh)
+        self.assertLessEqual(p50.gross_kwh, p80.gross_kwh)
+        self.assertLessEqual(p80.gross_kwh, p90.gross_kwh)
+        self.assertLessEqual(p90.gross_kwh, p100.gross_kwh)
+
+        fig_cov = create_battery_coverage_figure(cov_res, selected_coverage_pct=90.0)
+        self.assertGreaterEqual(len(fig_cov.data), 4)
+
+        ui_src = self._read_combined_ui_source()
+        self.assertIn("Smart Battery Sizing (Coverage vs. Capacity Tradeoff)", ui_src)
+        self.assertIn("comb_bess_cov_tradeoff_slider", ui_src)
+        self.assertIn("comb_bess_btn_apply_sweet_spot", ui_src)
+        self.assertIn("comb_bess_btn_apply_high_cov", ui_src)
+        self.assertNotIn("Apply 80% Compact", ui_src)
+        self.assertNotIn("Apply 50% Peak Shaver", ui_src)
 
 
 if __name__ == "__main__":

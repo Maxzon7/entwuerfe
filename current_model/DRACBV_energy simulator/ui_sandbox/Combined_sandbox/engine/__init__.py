@@ -49,6 +49,12 @@ from .solar_and_sizing import (
     compute_dual_generator_sizing,
     derive_quick_sizing,
 )
+from .bess_coverage_tradeoff import (
+    COVERAGE_TRADEOFF_SUMMARY_COLUMNS,
+    BatteryCoveragePoint,
+    BatteryCoverageCurveResult,
+    compute_battery_coverage_curve,
+)
 from .dispatch_simulation import (
     _fast_combined_dispatch_kernel,
     _execute_coupled_dispatch_arrays,
