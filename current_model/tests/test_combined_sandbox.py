@@ -3500,6 +3500,8 @@ class TestCombinedSandbox(unittest.TestCase):
             DEFAULT_POWERFLOW_COLORS,
             build_financial_chart_fp,
             build_snapshot_chart_sig,
+            create_combined_dispatch_soc_figure,
+            deserialize_figure_cache_from_json_map,
             get_or_build_figure,
         )
 
@@ -3566,6 +3568,9 @@ class TestCombinedSandbox(unittest.TestCase):
             "Total_Demand_kW": self.load_series.power_kw,
         })
 
+        stale_fig = go.Figure(go.Scatter(x=[1, 2], y=[3, 4]))
+        stale_cache = {"master_dispatch_soc__stale1234567890": stale_fig}
+
         bundle_bytes = build_scenario_bundle_bytes(
             scenario_name="Roundtrip Test Facility",
             load_series=self.load_series,
@@ -3575,6 +3580,7 @@ class TestCombinedSandbox(unittest.TestCase):
             financial_cfg=fin_cfg,
             sim_res=sim_res,
             saved_scenarios=saved_snaps,
+            figure_cache=stale_cache,
             tab1_active_source="csv",
             active_csv_df=csv_df,
             active_csv_filename="test_meter.csv",
@@ -3582,13 +3588,33 @@ class TestCombinedSandbox(unittest.TestCase):
             include_figures=True,
         )
         self.assertGreater(len(bundle_bytes), 5000)
+        self.assertLess(len(bundle_bytes), 800 * 1024, "Compact .dracscen bundle must stay under 800 KB")
 
         with zipfile.ZipFile(io.BytesIO(bundle_bytes), "r") as zf:
             z_names = set(zf.namelist())
             for req in ("manifest.json", "configs.json", "caches_and_tables.json", "arrays.npz"):
                 self.assertIn(req, z_names)
+            self.assertNotIn("figures/master_dispatch_soc__stale1234567890.plotly.json", z_names)
             fig_entries = [n for n in z_names if n.startswith("figures/") and n.endswith(".plotly.json")]
             self.assertGreaterEqual(len(fig_entries), 10)
+            for fe in fig_entries:
+                self.assertNotIn(b'"bdata"', zf.read(fe), f"Plotly 6 bdata must be normalized in {fe}")
+
+        # 2b. Verify Plotly 6 bdata JSON decoding prevents 0..N-1 diagonal ramp on Plotly 5.x
+        import base64
+        import json as _json
+        bdata_vals = np.array([10.5, 25.0, 42.25], dtype="<f4")
+        bdata_payload = _json.dumps({
+            "data": [{
+                "type": "scattergl",
+                "x": ["2025-01-01T00:00:00", "2025-01-01T00:15:00", "2025-01-01T00:30:00"],
+                "y": {"dtype": "f4", "bdata": base64.b64encode(bdata_vals.tobytes()).decode("ascii")},
+            }],
+            "layout": {},
+        })
+        decoded_figs = deserialize_figure_cache_from_json_map({"legacy_bdata": bdata_payload})
+        self.assertIn("legacy_bdata", decoded_figs)
+        self.assertEqual(list(decoded_figs["legacy_bdata"].data[0].y), [10.5, 25.0, 42.25])
 
         # 3. Clear _UNIT_SOLAR_CACHE and reload bundle -> verify zero-recomputation restore
         _ss_mod._UNIT_SOLAR_CACHE.clear()
@@ -3642,23 +3668,15 @@ class TestCombinedSandbox(unittest.TestCase):
         )
         self.assertIn(sol_key, _ss_mod._UNIT_SOLAR_CACHE)
 
-        # 4. Pre-cached Plotly figure hits without invoking builder_fn
+        # 4. Pre-cached lightweight Plotly figure hits without invoking builder_fn,
+        #    and on-demand 35,040-step master dispatch figure builds cleanly from compact arrays
         fig_cache = restored["figure_cache"]
         disp_fp = fps["dispatch_fp"]
-        colors_fp = tuple(sorted(DEFAULT_POWERFLOW_COLORS.items()))
         fin_fp = build_financial_chart_fp(restored["sim_res"])
 
         def _must_not_run():
             raise AssertionError("Figure builder should not run when pre-cached figure exists!")
 
-        self.assertIsInstance(
-            get_or_build_figure(fig_cache, "master_dispatch_soc", (disp_fp, colors_fp, False, None), _must_not_run),
-            go.Figure,
-        )
-        self.assertIsInstance(
-            get_or_build_figure(fig_cache, "subtab2_solar_production", (disp_fp, colors_fp), _must_not_run),
-            go.Figure,
-        )
         self.assertIsInstance(
             get_or_build_figure(fig_cache, "subtab3_bess_coverage", (fps["bess_cov_fp"], 90.0), _must_not_run),
             go.Figure,
@@ -3681,10 +3699,6 @@ class TestCombinedSandbox(unittest.TestCase):
             go.Figure,
         )
         self.assertIsInstance(
-            get_or_build_figure(fig_cache, "subtab1_csv_restored", ("test_meter.csv", len(csv_df), tuple(csv_df.columns), None), _must_not_run),
-            go.Figure,
-        )
-        self.assertIsInstance(
             get_or_build_figure(
                 fig_cache,
                 "ab_tco_15y",
@@ -3693,6 +3707,8 @@ class TestCombinedSandbox(unittest.TestCase):
             ),
             go.Figure,
         )
+        rebuilt_master = create_combined_dispatch_soc_figure(restored["sim_res"])
+        self.assertGreaterEqual(len(rebuilt_master.data), 4)
 
         # 5. Scenario Library CRUD round-trip + Synthetic consumers round-trip
         with tempfile.TemporaryDirectory() as tmpdir:

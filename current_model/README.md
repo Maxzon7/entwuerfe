@@ -442,7 +442,7 @@ Used for exporting and importing individual components between projects:
 
 ### 3. Self-Contained Combined Sandbox Instant Bundles (`.dracscen`)
 Used by [`Combined_sandbox`](file:///c:/Users/mwien/Documents/One%20drive2/OneDrive/Desktop/Arbeit%20prog/Web%20Development/entwuerfe/current_model/ui_sandbox/Combined_sandbox/) (`Save / Load Scenario` header popover & `saved_scenarios/` library) for zero-recomputation download/upload and 1-click library loading:
-* **Compressed ZIP Archive (`format: "drac_combined_scenario_bundle"`):** Contains `manifest.json`, `configs.json`, `arrays.npz` (35,040-step load profile, `_UNIT_SOLAR_CACHE` unit PV profile, full dispatch arrays, CSV/synthetic state, and Scenario A/B `float32` vectors), `caches_and_tables.json` (KPIs, Dual BESS/Gen sizing caches, Smart Coverage curve, financial tables, and Scenario A/B snapshots), and `figures/*.plotly.json` (pre-built interactive Plotly figures restored into `comb_figure_cache`).
+* **Compact Compressed ZIP Archive (`format: "drac_combined_scenario_bundle"`):** Contains `manifest.json`, `configs.json`, compact `arrays.npz` (deduplicated canonical 2025 grid, zero-array omission, 0.01 kW quantized dispatch & Scenario A/B `float32` vectors, `_UNIT_SOLAR_CACHE` unit PV profile), `caches_and_tables.json` (KPIs, Dual BESS/Gen sizing caches, Smart Coverage curve, financial tables, and Scenario A/B snapshots), and `figures/*.plotly.json` (cross-version Plotly 5.x/6.x normalized summary, financial, coverage, and comparison charts restored into `comb_figure_cache`, with zero `bdata` encoding).
 
 ---
 

@@ -2,14 +2,20 @@
 Fingerprint-keyed Plotly figure cache and JSON serialization helpers for
 Combined System Sandbox (`ui_sandbox/Combined_sandbox/charts/figure_cache.py`).
 
-Enables instant chart rendering on scenario bundle upload/reload without
-rebuilding 35,040-point WebGL traces or hover arrays, while automatically
-invalidating when any underlying simulation, color, or financial fingerprint changes.
+Includes cross-version Plotly 5.x <-> 6.x `bdata` normalization so figures cached
+locally on Plotly 6.x never render as `0..N-1` index ramps on Plotly 5.x cloud
+deployments, and separates lightweight summary figures (~25 KB total) from heavy
+35,040-point timeseries figures to keep cloud RAM & `.dracscen` bundles small.
 """
 
+import base64
+from datetime import date, datetime
 import hashlib
 import json
+import math
 from typing import Any, Callable, Dict, Optional, Tuple
+import numpy as np
+import pandas as pd
 import plotly.graph_objects as go
 import plotly.io as pio
 
@@ -37,7 +43,80 @@ from .financial_overview_charts import (
 from .scenario_comparison_charts import create_ab_15y_tco_comparison_figure
 
 
-FIGURE_CACHE_MAX_ENTRIES = 48
+FIGURE_CACHE_MAX_ENTRIES = 16
+
+_BDATA_DTYPE_MAP: Dict[str, Any] = {
+    "f4": "<f4",
+    "f8": "<f8",
+    "i1": "i1",
+    "i2": "<i2",
+    "i4": "<i4",
+    "i8": "<i8",
+    "u1": "u1",
+    "u2": "<u2",
+    "u4": "<u4",
+    "u8": "<u8",
+}
+
+
+def _decode_bdata_obj(obj: Dict[str, Any]) -> Optional[list]:
+    """Decodes a Plotly 6 binary-encoded `{dtype, bdata}` array dict into a plain Python list."""
+    dtype_code = str(obj.get("dtype", ""))
+    bdata_str = obj.get("bdata")
+    np_dt = _BDATA_DTYPE_MAP.get(dtype_code)
+    if np_dt is None or not isinstance(bdata_str, str):
+        return None
+    raw_bytes = base64.b64decode(bdata_str)
+    arr = np.frombuffer(raw_bytes, dtype=np_dt)
+    shape_str = obj.get("shape")
+    if isinstance(shape_str, str) and shape_str.strip():
+        try:
+            dims = tuple(int(s.strip()) for s in shape_str.split(",") if s.strip())
+            if dims:
+                arr = arr.reshape(dims)
+        except Exception:
+            pass
+    if np.issubdtype(arr.dtype, np.floating) and not np.all(np.isfinite(arr)):
+        return [None if (isinstance(x, float) and not math.isfinite(x)) else x for x in arr.tolist()]
+    return arr.tolist()
+
+
+def _normalize_plotly_json_tree(obj: Any) -> Any:
+    """
+    Recursively converts Plotly 6 `bdata` dicts, NumPy arrays, and Pandas timestamps
+    into plain JSON-safe lists/scalars compatible with both Plotly 5.x and 6.x.
+    """
+    if obj is None or isinstance(obj, (bool, int, str)):
+        return obj
+    if isinstance(obj, float):
+        return None if not math.isfinite(obj) else obj
+    if isinstance(obj, dict):
+        if "bdata" in obj and "dtype" in obj:
+            decoded = _decode_bdata_obj(obj)
+            if decoded is not None:
+                return _normalize_plotly_json_tree(decoded)
+        return {str(k): _normalize_plotly_json_tree(v) for k, v in obj.items()}
+    if isinstance(obj, np.ndarray):
+        if np.issubdtype(obj.dtype, np.datetime64):
+            return [ts.isoformat() if pd.notna(ts) else None for ts in pd.to_datetime(obj)]
+        if np.issubdtype(obj.dtype, np.floating) and not np.all(np.isfinite(obj)):
+            return [
+                _normalize_plotly_json_tree(x)
+                for x in obj.tolist()
+            ]
+        return obj.tolist()
+    if isinstance(obj, pd.DatetimeIndex):
+        return [ts.isoformat() if pd.notna(ts) else None for ts in obj]
+    if isinstance(obj, (pd.Timestamp, datetime, date)):
+        return obj.isoformat()
+    if isinstance(obj, np.generic):
+        py_val = obj.item()
+        if isinstance(py_val, float) and not math.isfinite(py_val):
+            return None
+        return py_val
+    if isinstance(obj, (list, tuple)):
+        return [_normalize_plotly_json_tree(x) for x in obj]
+    return obj
 
 
 def _canonicalize_fp(obj: Any) -> Any:
@@ -74,7 +153,7 @@ def get_or_build_figure(
 ) -> go.Figure:
     """
     Returns a cached Plotly `go.Figure` matching `(chart_id, fp_parts)`, or builds,
-    caches (with bounded LRU-like eviction), and returns it on a cache miss.
+    caches (with bounded FIFO eviction), and returns it on a cache miss.
     """
     key = make_figure_cache_key(chart_id, fp_parts)
     if isinstance(cache_dict, dict) and key in cache_dict:
@@ -133,21 +212,28 @@ def build_snapshot_chart_sig(snap: Optional[CombinedScenarioSnapshot]) -> Option
 
 
 def serialize_figure_cache_to_json_map(cache_dict: Dict[str, go.Figure]) -> Dict[str, str]:
-    """Serializes cached Plotly `go.Figure` instances into `{cache_key: json_str}`."""
+    """
+    Serializes cached Plotly `go.Figure` instances into `{cache_key: json_str}` using
+    plain JSON arrays (never Plotly 6 `bdata` dicts) for Plotly 5.x/6.x portability.
+    """
     out: Dict[str, str] = {}
     if not isinstance(cache_dict, dict):
         return out
     for key, fig in cache_dict.items():
         if isinstance(fig, go.Figure):
             try:
-                out[str(key)] = pio.to_json(fig, validate=False)
+                clean_dict = _normalize_plotly_json_tree(fig.to_plotly_json())
+                out[str(key)] = json.dumps(clean_dict, separators=(",", ":"))
             except Exception:
                 continue
     return out
 
 
 def deserialize_figure_cache_from_json_map(json_map: Dict[str, str]) -> Dict[str, go.Figure]:
-    """Reconstructs `{cache_key: go.Figure}` from JSON strings stored in a scenario bundle."""
+    """
+    Reconstructs `{cache_key: go.Figure}` from JSON strings stored in a scenario bundle,
+    decoding any legacy Plotly 6 `bdata` payloads cleanly for Plotly 5.x environments.
+    """
     restored: Dict[str, go.Figure] = {}
     if not isinstance(json_map, dict):
         return restored
@@ -155,7 +241,9 @@ def deserialize_figure_cache_from_json_map(json_map: Dict[str, str]) -> Dict[str
         if not isinstance(raw_json, str) or not raw_json:
             continue
         try:
-            fig = pio.from_json(raw_json, skip_invalid=True)
+            raw_dict = json.loads(raw_json)
+            clean_dict = _normalize_plotly_json_tree(raw_dict)
+            fig = pio.from_json(json.dumps(clean_dict, separators=(",", ":")), skip_invalid=True)
             if isinstance(fig, go.Figure):
                 restored[str(key)] = fig
         except Exception:
@@ -175,57 +263,97 @@ def prebuild_scenario_figures(
     active_csv_filename: Optional[str] = None,
     saved_scenarios: Optional[Dict[str, CombinedScenarioSnapshot]] = None,
     existing_cache: Optional[Dict[str, go.Figure]] = None,
+    include_heavy_timeseries_figures: bool = False,
 ) -> Dict[str, go.Figure]:
     """
-    Pre-builds (or reuses from `existing_cache`) all active primary Plotly figures
-    for a Combined Sandbox scenario so an uploaded `.dracscen` bundle renders immediately.
+    Pre-builds ONLY the current scenario's active figures into an isolated export dict
+    (never leaking stale historical session figures). By default, omits the 3 massive
+    35,040-point timeseries JSON blobs (`include_heavy_timeseries_figures=False`) while
+    caching all lightweight summary, financial, coverage, and comparison charts (~25 KB).
     """
-    cache: Dict[str, go.Figure] = dict(existing_cache) if isinstance(existing_cache, dict) else {}
+    export_cache: Dict[str, go.Figure] = {}
     colors = dict(color_overrides or DEFAULT_POWERFLOW_COLORS)
     colors_fp = tuple(sorted(colors.items()))
     cfg = sim_res.system_config
 
-    # 1. Level 3 Master Dispatch & Battery SoC
-    get_or_build_figure(
-        cache,
-        "master_dispatch_soc",
-        (dispatch_fp, colors_fp, bool(merge_pauses), None),
-        lambda: create_combined_dispatch_soc_figure(
-            sim_res=sim_res,
-            initial_range=None,
-            color_overrides=colors,
-            merge_phase_gap_steps=2 if merge_pauses else 0,
-            merge_excess_gap_steps=2 if merge_pauses else 0,
-            focus_event=None,
-        ),
-    )
+    def _put(chart_id: str, fp_parts: Any, builder_fn: Callable[[], go.Figure]) -> None:
+        key = make_figure_cache_key(chart_id, fp_parts)
+        if isinstance(existing_cache, dict) and key in existing_cache:
+            hit = existing_cache[key]
+            if isinstance(hit, go.Figure):
+                export_cache[key] = hit
+                return
+        export_cache[key] = builder_fn()
 
-    # 2. Sub-Tab 2 Standalone Solar Production (if Solar active)
-    if bool(getattr(cfg, "enable_solar", False)):
-        n_steps = len(sim_res.timestamps) if sim_res.timestamps is not None and len(sim_res.timestamps) > 0 else 35040
-        prod_summary = compute_standalone_solar_production_summary(
-            system_cfg=cfg,
-            solar_derivation=sim_res.solar_derivation,
-            n_steps=n_steps,
-        )
-        get_or_build_figure(
-            cache,
-            "subtab2_solar_production",
-            (dispatch_fp, colors_fp),
-            lambda: create_solar_production_figure(
-                timestamps=sim_res.timestamps,
-                solar_production_kw=prod_summary["solar_production_kw"],
-                solar_potential_kw=prod_summary["solar_potential_kw"],
-                inverter_ac_kw=float(prod_summary["inverter_ac_kw"]),
+    if include_heavy_timeseries_figures:
+        # 1. Level 3 Master Dispatch & Battery SoC
+        _put(
+            "master_dispatch_soc",
+            (dispatch_fp, colors_fp, bool(merge_pauses), None),
+            lambda: create_combined_dispatch_soc_figure(
+                sim_res=sim_res,
+                initial_range=None,
                 color_overrides=colors,
+                merge_phase_gap_steps=2 if merge_pauses else 0,
+                merge_excess_gap_steps=2 if merge_pauses else 0,
+                focus_event=None,
             ),
         )
+
+        # 2. Sub-Tab 2 Standalone Solar Production (if Solar active)
+        if bool(getattr(cfg, "enable_solar", False)):
+            n_steps = len(sim_res.timestamps) if sim_res.timestamps is not None and len(sim_res.timestamps) > 0 else 35040
+            prod_summary = compute_standalone_solar_production_summary(
+                system_cfg=cfg,
+                solar_derivation=sim_res.solar_derivation,
+                n_steps=n_steps,
+            )
+            _put(
+                "subtab2_solar_production",
+                (dispatch_fp, colors_fp),
+                lambda: create_solar_production_figure(
+                    timestamps=sim_res.timestamps,
+                    solar_production_kw=prod_summary["solar_production_kw"],
+                    solar_potential_kw=prod_summary["solar_potential_kw"],
+                    inverter_ac_kw=float(prod_summary["inverter_ac_kw"]),
+                    color_overrides=colors,
+                ),
+            )
+
+        # 6. Sub-Tab 1 Restored CSV Load Profile Figure (when CSV DataFrame is available)
+        if active_csv_df is not None and hasattr(active_csv_df, "empty") and not active_csv_df.empty:
+            fname = str(active_csv_filename or "Restored_Meter_Data.csv")
+            total_col = "Total_Demand_kW"
+            if total_col in active_csv_df.columns and "timestamp" in active_csv_df.columns:
+                try:
+                    from ui_sandbox.Currentsituation_sandbox.consumption.csv_inspector.charts import (
+                        create_csv_inspector_figure,
+                    )
+                except ImportError:
+                    from current_model.ui_sandbox.Currentsituation_sandbox.consumption.csv_inspector.charts import (
+                        create_csv_inspector_figure,
+                    )
+                other_cols = [c for c in active_csv_df.columns if c not in ("timestamp", total_col)]
+                plot_cols = other_cols if other_cols else [total_col]
+                peak_kw = float(active_csv_df[total_col].max())
+                csv_fp = (fname, len(active_csv_df), tuple(active_csv_df.columns), None)
+                _put(
+                    "subtab1_csv_restored",
+                    csv_fp,
+                    lambda: create_csv_inspector_figure(
+                        df_clean=active_csv_df,
+                        file_name=fname,
+                        selected_power_cols=plot_cols,
+                        total_col=total_col,
+                        peak_kw=peak_kw,
+                        grid_limit_kw=None,
+                    ),
+                )
 
     # 3. Sub-Tab 3 Smart Battery Coverage Tradeoff Curve (if exceedance exists)
     if cov_res is not None and getattr(cov_res, "has_exceedance", False) and bess_cov_fp is not None:
         cov_val = float(selected_cov)
-        get_or_build_figure(
-            cache,
+        _put(
             "subtab3_bess_coverage",
             (bess_cov_fp, round(cov_val, 1)),
             lambda: create_battery_coverage_figure(cov_res, selected_coverage_pct=cov_val),
@@ -233,14 +361,12 @@ def prebuild_scenario_figures(
 
     # 4. Sub-Tab 5 (and 6.3) Supply Mix Donut & Component Utilization Bars
     diag = compute_system_utilization_diagnostics(sim_res)
-    get_or_build_figure(
-        cache,
+    _put(
         "supply_mix_pie",
         (dispatch_fp, 340),
         lambda: create_supply_mix_pie_figure(diag, height=340),
     )
-    get_or_build_figure(
-        cache,
+    _put(
         "component_util_bars",
         (dispatch_fp, 340),
         lambda: create_component_utilization_bars_figure(diag, height=340),
@@ -249,47 +375,15 @@ def prebuild_scenario_figures(
     # 5. Sub-Tab 6 Financial Overview & Monthly Bill Progression (if Financials active)
     if bool(getattr(cfg, "enable_financials", False)) and getattr(sim_res, "financial_kpis", None) is not None:
         fin_fp = build_financial_chart_fp(sim_res)
-        get_or_build_figure(cache, "fin_tco_15y", fin_fp, lambda: create_financial_tco_trajectory_figure(sim_res))
-        get_or_build_figure(cache, "fin_waterfall", fin_fp, lambda: create_financial_waterfall_bridge_figure(sim_res))
-        get_or_build_figure(cache, "fin_cost_comp", fin_fp, lambda: create_financial_cost_comparison_figure(sim_res))
-        get_or_build_figure(cache, "fin_monthly_cf", fin_fp, lambda: create_financial_monthly_cashflow_figure(sim_res))
-        get_or_build_figure(
-            cache,
+        _put("fin_tco_15y", fin_fp, lambda: create_financial_tco_trajectory_figure(sim_res))
+        _put("fin_waterfall", fin_fp, lambda: create_financial_waterfall_bridge_figure(sim_res))
+        _put("fin_cost_comp", fin_fp, lambda: create_financial_cost_comparison_figure(sim_res))
+        _put("fin_monthly_cf", fin_fp, lambda: create_financial_monthly_cashflow_figure(sim_res))
+        _put(
             "fin_grid_bill_prog",
             (fin_fp, "Combined System Bill"),
             lambda: create_monthly_grid_bill_progression_figure(sim_res, view_mode="Combined System Bill"),
         )
-
-    # 6. Sub-Tab 1 Restored CSV Load Profile Figure (when CSV DataFrame is available)
-    if active_csv_df is not None and hasattr(active_csv_df, "empty") and not active_csv_df.empty:
-        fname = str(active_csv_filename or "Restored_Meter_Data.csv")
-        total_col = "Total_Demand_kW"
-        if total_col in active_csv_df.columns and "timestamp" in active_csv_df.columns:
-            try:
-                from ui_sandbox.Currentsituation_sandbox.consumption.csv_inspector.charts import (
-                    create_csv_inspector_figure,
-                )
-            except ImportError:
-                from current_model.ui_sandbox.Currentsituation_sandbox.consumption.csv_inspector.charts import (
-                    create_csv_inspector_figure,
-                )
-            other_cols = [c for c in active_csv_df.columns if c not in ("timestamp", total_col)]
-            plot_cols = other_cols if other_cols else [total_col]
-            peak_kw = float(active_csv_df[total_col].max())
-            csv_fp = (fname, len(active_csv_df), tuple(active_csv_df.columns), None)
-            get_or_build_figure(
-                cache,
-                "subtab1_csv_restored",
-                csv_fp,
-                lambda: create_csv_inspector_figure(
-                    df_clean=active_csv_df,
-                    file_name=fname,
-                    selected_power_cols=plot_cols,
-                    total_col=total_col,
-                    peak_kw=peak_kw,
-                    grid_limit_kw=None,
-                ),
-            )
 
     # 7. Sub-Tab 7 Scenario Comparison Charts (if Slot A / B saved)
     if isinstance(saved_scenarios, dict) and (saved_scenarios.get("A") is not None or saved_scenarios.get("B") is not None):
@@ -302,8 +396,7 @@ def prebuild_scenario_figures(
             for s in (snap_a, snap_b)
             if s is not None
         ):
-            get_or_build_figure(
-                cache,
+            _put(
                 "ab_tco_15y",
                 (sig_a, sig_b, 390),
                 lambda: create_ab_15y_tco_comparison_figure(snap_a, snap_b, height=390),
@@ -311,17 +404,15 @@ def prebuild_scenario_figures(
         for slot_id, snap_obj, slot_sig in (("A", snap_a, sig_a), ("B", snap_b, sig_b)):
             if snap_obj is None:
                 continue
-            get_or_build_figure(
-                cache,
+            _put(
                 f"ab_pie_{slot_id}",
                 (slot_sig, 320),
                 lambda s=snap_obj: create_supply_mix_pie_figure(s.utilization_diagnostics, height=320),
             )
-            get_or_build_figure(
-                cache,
+            _put(
                 f"ab_util_{slot_id}",
                 (slot_sig, 310),
                 lambda s=snap_obj: create_component_utilization_bars_figure(s.utilization_diagnostics, height=310),
             )
 
-    return cache
+    return export_cache

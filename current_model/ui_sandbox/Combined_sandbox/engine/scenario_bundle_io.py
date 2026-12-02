@@ -24,9 +24,17 @@ import pandas as pd
 try:
     from current_model.models.load_component import SimpleConsumer, consumers_from_drac, consumers_to_drac
     from current_model.ui_sandbox.Currentsituation_sandbox.engine.config_and_models import LoadSeries2025
+    from current_model.ui_sandbox.Currentsituation_sandbox.engine.consumption_pipeline import (
+        classify_liander_tou_window,
+        create_reference_2025_timestamps,
+    )
 except ImportError:
     from models.load_component import SimpleConsumer, consumers_from_drac, consumers_to_drac
     from ui_sandbox.Currentsituation_sandbox.engine.config_and_models import LoadSeries2025
+    from ui_sandbox.Currentsituation_sandbox.engine.consumption_pipeline import (
+        classify_liander_tou_window,
+        create_reference_2025_timestamps,
+    )
 
 from .bess_coverage_tradeoff import (
     COVERAGE_CURVE_SCHEMA,
@@ -49,6 +57,10 @@ from .models_and_presets import (
     SystemUtilizationDiagnostics,
 )
 from .scenario_bundle_serializers import (
+    DEFAULT_SAVED_SCENARIOS_DIR,
+    SCENARIO_BUNDLE_FORMAT,
+    SCENARIO_BUNDLE_VERSION,
+    SCENARIO_FILE_EXT,
     _cov_curve_from_dict,
     _cov_curve_to_dict,
     _dataclass_from_dict,
@@ -59,6 +71,11 @@ from .scenario_bundle_serializers import (
     _dual_bess_to_dict,
     _snapshot_from_dict,
     _snapshot_to_dict,
+    delete_bundle_from_library,
+    list_library_scenarios,
+    load_bundle_from_library,
+    sanitize_scenario_filename,
+    save_bundle_to_library,
 )
 from . import solar_and_sizing as _solar_sizing_mod
 from .scenario_comparison_engine import (
@@ -69,15 +86,6 @@ from .solar_and_sizing import (
     compute_dual_battery_sizing,
     compute_dual_generator_sizing,
     get_unit_solar_generation_profile,
-)
-
-
-SCENARIO_BUNDLE_FORMAT = "drac_combined_scenario_bundle"
-SCENARIO_BUNDLE_VERSION = "1.0"
-SCENARIO_FILE_EXT = ".dracscen"
-DEFAULT_SAVED_SCENARIOS_DIR = os.path.join(
-    os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
-    "saved_scenarios",
 )
 
 
@@ -321,6 +329,7 @@ def build_scenario_bundle_bytes(
     fin_chart_gallery_sel: str = "15-Year Cumulative TCO & Break-Even Trajectory",
     merge_pauses: bool = False,
     include_figures: bool = True,
+    include_heavy_timeseries_figures: bool = False,
 ) -> bytes:
     """
     Serializes the complete active Combined Sandbox scenario (configs, load series,
@@ -426,46 +435,92 @@ def build_scenario_bundle_bytes(
             active_csv_filename=active_csv_filename,
             saved_scenarios=saved_scenarios,
             existing_cache=figure_cache,
+            include_heavy_timeseries_figures=include_heavy_timeseries_figures,
         )
         figure_json_map = serialize_figure_cache_to_json_map(populated_figs)
 
-    # Assemble NPZ arrays
+    # Assemble compact NPZ arrays (omit canonical 2025 grid & all-zero arrays)
+    ts_idx = pd.DatetimeIndex(load_series.timestamps)
+    ref_2025_ts = create_reference_2025_timestamps()
+    canonical_2025_ts = bool(
+        len(ts_idx) == len(ref_2025_ts)
+        and ts_idx.equals(ref_2025_ts)
+        and np.array_equal(np.asarray(load_series.month_indices, dtype=np.intp), ref_2025_ts.month.to_numpy(dtype=np.intp))
+        and np.array_equal(np.asarray(load_series.is_peak_tou, dtype=bool), classify_liander_tou_window(ref_2025_ts))
+    )
+
     npz_arrays: Dict[str, np.ndarray] = {
-        "load_timestamps_ns": pd.DatetimeIndex(load_series.timestamps).asi8.astype(np.int64),
         "load_power_kw": np.asarray(load_series.power_kw, dtype=np.float64),
-        "load_month_indices": np.asarray(load_series.month_indices, dtype=np.int16),
-        "load_is_peak_tou": np.asarray(load_series.is_peak_tou, dtype=bool),
-        "load_is_gap": np.asarray(
-            load_series.is_gap if load_series.is_gap is not None else np.zeros(len(load_series.power_kw), dtype=bool),
-            dtype=bool,
-        ),
-        "unit_solar_profile": np.asarray(unit_sol_prof, dtype=np.float32),
-        "sim_is_gap": np.asarray(sim_res.is_gap, dtype=bool),
-        "sim_gen_running_mask": np.asarray(sim_res.gen_running_mask, dtype=bool),
+        "unit_solar_profile": np.round(np.asarray(unit_sol_prof, dtype=np.float32), 4),
     }
+    if not canonical_2025_ts:
+        npz_arrays["load_timestamps_ns"] = ts_idx.asi8.astype(np.int64)
+        npz_arrays["load_month_indices"] = np.asarray(load_series.month_indices, dtype=np.int16)
+        npz_arrays["load_is_peak_tou"] = np.asarray(load_series.is_peak_tou, dtype=bool)
+
+    load_gap_arr = np.asarray(
+        load_series.is_gap if load_series.is_gap is not None else np.zeros(len(load_series.power_kw), dtype=bool),
+        dtype=bool,
+    )
+    if np.any(load_gap_arr):
+        npz_arrays["load_is_gap"] = load_gap_arr
+    sim_gap_arr = np.asarray(sim_res.is_gap, dtype=bool)
+    if np.any(sim_gap_arr) and not np.array_equal(sim_gap_arr, load_gap_arr):
+        npz_arrays["sim_is_gap"] = sim_gap_arr
+    elif np.any(sim_gap_arr):
+        npz_arrays["sim_is_gap"] = sim_gap_arr
+
+    sim_gen_mask = np.asarray(sim_res.gen_running_mask, dtype=bool)
+    if np.any(sim_gen_mask):
+        npz_arrays["sim_gen_running_mask"] = sim_gen_mask
+
     if load_series.tou_window_codes is not None:
         npz_arrays["load_tou_window_codes"] = np.asarray(load_series.tou_window_codes, dtype=np.int8)
 
+    zero_sim_arrays: List[str] = []
     for arr_name in _SIM_F32_ARRAYS:
+        if arr_name == "load_kw":
+            continue
         val = getattr(sim_res, arr_name, None)
         if val is not None:
-            npz_arrays[f"sim_{arr_name}"] = np.asarray(val, dtype=np.float32)
+            arr_q = np.round(np.asarray(val, dtype=np.float32), 2)
+            if np.any(arr_q != 0.0):
+                npz_arrays[f"sim_{arr_name}"] = arr_q
+            else:
+                zero_sim_arrays.append(arr_name)
 
-    # Optional CSV DataFrame (preserve exact columns for Sub-Tab 1 restored view)
+    # Optional CSV DataFrame (deduplicate when identical to load_series)
     csv_meta: Optional[Dict[str, Any]] = None
     if active_csv_df is not None and isinstance(active_csv_df, pd.DataFrame) and not active_csv_df.empty:
         csv_cols = [str(c) for c in active_csv_df.columns]
+        matches_load = bool(
+            csv_cols == ["timestamp", "Total_Demand_kW"]
+            and len(active_csv_df) == len(ts_idx)
+            and pd.DatetimeIndex(pd.to_datetime(active_csv_df["timestamp"], errors="coerce")).equals(ts_idx)
+            and np.allclose(
+                pd.to_numeric(active_csv_df["Total_Demand_kW"], errors="coerce").fillna(0.0).to_numpy(dtype=np.float64),
+                load_series.power_kw,
+                atol=1e-4,
+            )
+        )
         csv_num_cols: List[str] = []
-        for idx_c, col in enumerate(active_csv_df.columns):
-            if col == "timestamp":
-                npz_arrays["csv_timestamp_ns"] = pd.to_datetime(active_csv_df[col], errors="coerce").astype("int64").to_numpy()
-            elif pd.api.types.is_numeric_dtype(active_csv_df[col]):
-                npz_arrays[f"csv_col_{idx_c}"] = pd.to_numeric(active_csv_df[col], errors="coerce").fillna(0.0).to_numpy(dtype=np.float32)
-                csv_num_cols.append(str(col))
+        if not matches_load:
+            for idx_c, col in enumerate(active_csv_df.columns):
+                if col == "timestamp":
+                    npz_arrays["csv_timestamp_ns"] = pd.to_datetime(active_csv_df[col], errors="coerce").astype("int64").to_numpy()
+                elif pd.api.types.is_numeric_dtype(active_csv_df[col]):
+                    npz_arrays[f"csv_col_{idx_c}"] = np.round(
+                        pd.to_numeric(active_csv_df[col], errors="coerce").fillna(0.0).to_numpy(dtype=np.float32),
+                        2,
+                    )
+                    csv_num_cols.append(str(col))
+        else:
+            csv_num_cols = ["Total_Demand_kW"]
         csv_meta = {
             "filename": str(active_csv_filename or "Restored_Meter_Data.csv"),
             "columns": csv_cols,
             "numeric_cols": csv_num_cols,
+            "matches_load_series": matches_load,
         }
 
     saved_snaps_payload: Dict[str, Any] = {}
@@ -489,6 +544,7 @@ def build_scenario_bundle_bytes(
         "created_at": datetime.now().strftime("%Y-%m-%d %H:%M"),
         "load_label": str(load_label or "Active Load Profile"),
         "tab1_active_source": str(tab1_active_source or "csv"),
+        "canonical_2025_ts": canonical_2025_ts,
         "unit_solar_meta": {
             "spec_yield": float(unit_spec_yield),
             "source_label": str(unit_sol_label),
@@ -525,6 +581,7 @@ def build_scenario_bundle_bytes(
         "saved_scenarios": saved_snaps_payload,
         "csv_meta": csv_meta,
         "synthetic": synthetic_payload,
+        "zero_sim_arrays": zero_sim_arrays,
     }
 
     npz_buf = io.BytesIO()
@@ -535,7 +592,7 @@ def build_scenario_bundle_bytes(
         zf.writestr("manifest.json", json.dumps(manifest, indent=2))
         zf.writestr("configs.json", json.dumps(configs, indent=2))
         zf.writestr("caches_and_tables.json", json.dumps(caches_and_tables))
-        zf.writestr("arrays.npz", npz_buf.getvalue())
+        zf.writestr("arrays.npz", npz_buf.getvalue(), compress_type=zipfile.ZIP_STORED)
         for fig_key, fig_json in figure_json_map.items():
             zf.writestr(f"figures/{fig_key}.plotly.json", fig_json)
 
@@ -575,20 +632,34 @@ def load_scenario_bundle_bytes(raw_bytes: bytes) -> Dict[str, Any]:
 
     with np.load(io.BytesIO(npz_bytes), allow_pickle=False) as npz:
         npz_files = set(npz.files)
-        ts_idx = pd.DatetimeIndex(pd.to_datetime(npz["load_timestamps_ns"], unit="ns"))
         load_power_kw = np.asarray(npz["load_power_kw"], dtype=np.float64).copy()
+        n_steps = len(load_power_kw)
+        if manifest.get("canonical_2025_ts") and "load_timestamps_ns" not in npz_files:
+            ts_idx = create_reference_2025_timestamps()
+            month_indices = ts_idx.month.to_numpy(dtype=np.intp)
+            is_peak_tou = classify_liander_tou_window(ts_idx)
+        else:
+            ts_idx = pd.DatetimeIndex(pd.to_datetime(npz["load_timestamps_ns"], unit="ns"))
+            month_indices = np.asarray(npz["load_month_indices"], dtype=np.intp).copy()
+            is_peak_tou = np.asarray(npz["load_is_peak_tou"], dtype=bool).copy()
+
+        load_is_gap = (
+            np.asarray(npz["load_is_gap"], dtype=bool).copy()
+            if "load_is_gap" in npz_files
+            else np.zeros(n_steps, dtype=bool)
+        )
         load_series = LoadSeries2025(
             timestamps=ts_idx,
             power_kw=load_power_kw,
             energy_kwh=load_power_kw * 0.25,
-            month_indices=np.asarray(npz["load_month_indices"], dtype=np.intp).copy(),
-            is_peak_tou=np.asarray(npz["load_is_peak_tou"], dtype=bool).copy(),
+            month_indices=month_indices,
+            is_peak_tou=is_peak_tou,
             tou_window_codes=(
                 np.asarray(npz["load_tou_window_codes"], dtype=int).copy()
                 if "load_tou_window_codes" in npz_files
                 else None
             ),
-            is_gap=np.asarray(npz["load_is_gap"], dtype=bool).copy(),
+            is_gap=load_is_gap,
         )
 
         system_cfg = _dataclass_from_dict(CombinedSystemConfig, configs.get("system_config"))
@@ -611,9 +682,15 @@ def load_scenario_bundle_bytes(raw_bytes: bytes) -> Dict[str, Any]:
                 source_label=str(unit_meta.get("source_label", "Restored Cached Solar Data")),
             )
 
+        zero_sim_set = set(caches.get("zero_sim_arrays", []))
+
         def _get_sim_arr(name: str, default_dtype: Any = np.float64) -> Optional[np.ndarray]:
             k = f"sim_{name}"
-            return np.asarray(npz[k], dtype=default_dtype).copy() if k in npz_files else None
+            if k in npz_files:
+                return np.asarray(npz[k], dtype=default_dtype).copy()
+            if name in zero_sim_set:
+                return np.zeros(n_steps, dtype=default_dtype)
+            return None
 
         dfs = {name: _df_from_payload(caches.get("sim_dataframes", {}).get(name)) for name in _SIM_DATAFRAMES}
         fin_kpis_raw = caches.get("financial_kpis")
@@ -642,10 +719,18 @@ def load_scenario_bundle_bytes(raw_bytes: bytes) -> Dict[str, Any]:
             gen_to_load_kw=_get_sim_arr("gen_to_load_kw"),
             gen_to_bess_kw=_get_sim_arr("gen_to_bess_kw"),
             gen_fuel_step=_get_sim_arr("gen_fuel_step"),
-            gen_running_mask=np.asarray(npz["sim_gen_running_mask"], dtype=bool).copy(),
+            gen_running_mask=(
+                np.asarray(npz["sim_gen_running_mask"], dtype=bool).copy()
+                if "sim_gen_running_mask" in npz_files
+                else np.zeros(n_steps, dtype=bool)
+            ),
             grid_import_kw=_get_sim_arr("grid_import_kw"),
             unmet_overload_kw=_get_sim_arr("unmet_overload_kw"),
-            is_gap=np.asarray(npz["sim_is_gap"], dtype=bool).copy(),
+            is_gap=(
+                np.asarray(npz["sim_is_gap"], dtype=bool).copy()
+                if "sim_is_gap" in npz_files
+                else load_is_gap.copy()
+            ),
             solar_potential_kw=_get_sim_arr("solar_potential_kw"),
             summary_table_df=dfs["summary_table_df"],
             monthly_balance_df=dfs["monthly_balance_df"],
@@ -669,14 +754,20 @@ def load_scenario_bundle_bytes(raw_bytes: bytes) -> Dict[str, Any]:
         csv_meta = caches.get("csv_meta")
         if isinstance(csv_meta, dict) and csv_meta.get("columns"):
             csv_filename = str(csv_meta.get("filename") or "Restored_Meter_Data.csv")
-            col_dict: Dict[str, Any] = {}
-            for idx_c, col_name in enumerate(csv_meta["columns"]):
-                if col_name == "timestamp" and "csv_timestamp_ns" in npz_files:
-                    col_dict["timestamp"] = pd.to_datetime(npz["csv_timestamp_ns"], unit="ns")
-                elif f"csv_col_{idx_c}" in npz_files:
-                    col_dict[str(col_name)] = np.asarray(npz[f"csv_col_{idx_c}"], dtype=float)
-            if col_dict:
-                csv_df = pd.DataFrame(col_dict)
+            if csv_meta.get("matches_load_series"):
+                csv_df = pd.DataFrame({
+                    "timestamp": ts_idx,
+                    "Total_Demand_kW": load_power_kw.copy(),
+                })
+            else:
+                col_dict: Dict[str, Any] = {}
+                for idx_c, col_name in enumerate(csv_meta["columns"]):
+                    if col_name == "timestamp" and "csv_timestamp_ns" in npz_files:
+                        col_dict["timestamp"] = pd.to_datetime(npz["csv_timestamp_ns"], unit="ns")
+                    elif f"csv_col_{idx_c}" in npz_files:
+                        col_dict[str(col_name)] = np.asarray(npz[f"csv_col_{idx_c}"], dtype=float)
+                if col_dict:
+                    csv_df = pd.DataFrame(col_dict)
 
         # Restore optional Synthetic consumers + holidays
         syn_consumers: Optional[List[SimpleConsumer]] = None
@@ -784,88 +875,3 @@ def load_scenario_bundle_bytes(raw_bytes: bytes) -> Dict[str, Any]:
         },
         "widget_sync": widget_sync,
     }
-
-
-# ======================================================================================
-# 5. Saved Scenarios Library CRUD (`saved_scenarios/`)
-# ======================================================================================
-
-def sanitize_scenario_filename(name: str) -> str:
-    """Converts a human scenario name into a safe `.dracscen` filename."""
-    clean = re.sub(r"[^a-zA-Z0-9._-]+", "_", (name or "").strip()).strip("._-")
-    if not clean:
-        clean = "combined_scenario"
-    if not clean.lower().endswith(SCENARIO_FILE_EXT):
-        clean += SCENARIO_FILE_EXT
-    return clean
-
-
-def list_library_scenarios(library_dir: Optional[str] = None) -> List[Dict[str, Any]]:
-    """Lists saved `.dracscen` files by reading only `manifest.json` from each archive."""
-    target_dir = library_dir or DEFAULT_SAVED_SCENARIOS_DIR
-    if not os.path.isdir(target_dir):
-        return []
-    entries: List[Dict[str, Any]] = []
-    for fname in os.listdir(target_dir):
-        if not fname.lower().endswith(SCENARIO_FILE_EXT):
-            continue
-        fpath = os.path.join(target_dir, fname)
-        if not os.path.isfile(fpath):
-            continue
-        meta: Dict[str, Any] = {}
-        try:
-            with zipfile.ZipFile(fpath, mode="r") as zf:
-                if "manifest.json" in zf.namelist():
-                    meta = json.loads(zf.read("manifest.json").decode("utf-8"))
-        except Exception:
-            continue
-        entries.append(
-            {
-                "filename": fname,
-                "path": fpath,
-                "name": str(meta.get("scenario_name") or os.path.splitext(fname)[0]),
-                "created_at": str(meta.get("created_at") or ""),
-                "load_label": str(meta.get("load_label") or ""),
-                "size_kb": round(os.path.getsize(fpath) / 1024.0, 1),
-                "mtime": os.path.getmtime(fpath),
-            }
-        )
-    entries.sort(key=lambda item: (item["created_at"], item["mtime"]), reverse=True)
-    return entries
-
-
-def save_bundle_to_library(
-    bundle_bytes: bytes,
-    scenario_name: str,
-    library_dir: Optional[str] = None,
-) -> str:
-    """Writes `.dracscen` bundle bytes into `library_dir` and returns the saved filename."""
-    target_dir = library_dir or DEFAULT_SAVED_SCENARIOS_DIR
-    os.makedirs(target_dir, exist_ok=True)
-    fname = sanitize_scenario_filename(scenario_name)
-    fpath = os.path.join(target_dir, fname)
-    with open(fpath, "wb") as handle:
-        handle.write(bundle_bytes)
-    return fname
-
-
-def load_bundle_from_library(filename: str, library_dir: Optional[str] = None) -> bytes:
-    """Reads `.dracscen` bytes for `filename` safely from `library_dir`."""
-    target_dir = os.path.abspath(library_dir or DEFAULT_SAVED_SCENARIOS_DIR)
-    safe_name = os.path.basename(filename)
-    fpath = os.path.abspath(os.path.join(target_dir, safe_name))
-    if os.path.commonpath([target_dir, fpath]) != target_dir or not os.path.isfile(fpath):
-        raise FileNotFoundError(f"Saved scenario not found: {safe_name}")
-    with open(fpath, "rb") as handle:
-        return handle.read()
-
-
-def delete_bundle_from_library(filename: str, library_dir: Optional[str] = None) -> bool:
-    """Deletes `filename` from `library_dir`; returns True if deleted."""
-    target_dir = os.path.abspath(library_dir or DEFAULT_SAVED_SCENARIOS_DIR)
-    safe_name = os.path.basename(filename)
-    fpath = os.path.abspath(os.path.join(target_dir, safe_name))
-    if os.path.commonpath([target_dir, fpath]) == target_dir and os.path.isfile(fpath):
-        os.remove(fpath)
-        return True
-    return False

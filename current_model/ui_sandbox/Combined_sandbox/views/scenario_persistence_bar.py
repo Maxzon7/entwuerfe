@@ -429,6 +429,7 @@ def render_scenario_persistence_header(
                         fin_chart_gallery_sel=str(st.session_state.get("comb_fin_chart_gallery_sel", "15-Year Cumulative TCO & Break-Even Trajectory")),
                         merge_pauses=bool(st.session_state.get("comb_po_merge_pauses", False)),
                         include_figures=True,
+                        include_heavy_timeseries_figures=False,
                     )
 
             prepared_bytes = st.session_state.get("comb_prepared_bundle_bytes")
@@ -436,7 +437,7 @@ def render_scenario_persistence_header(
                 dl_filename = sanitize_scenario_filename(scen_name_input)
                 st.caption(
                     f":material/check_circle: Ready: **{len(prepared_bytes) / 1024.0:,.1f} KB** "
-                    "(includes cached results & interactive charts)."
+                    "(compact bundle with cached simulations & summary charts)."
                 )
                 sv1, sv2 = st.columns(2)
                 with sv1:
