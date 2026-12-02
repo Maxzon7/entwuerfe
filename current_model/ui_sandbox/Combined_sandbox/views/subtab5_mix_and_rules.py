@@ -28,6 +28,7 @@ from .state_and_helpers import (
     determine_smart_modular_units,
     create_supply_mix_pie_figure,
     create_component_utilization_bars_figure,
+    get_or_build_figure,
     _load_fingerprint,
     _physical_sys_tuple,
     _rules_tuple,
@@ -185,9 +186,17 @@ def render_supply_mix_and_utilization_overview(
 
         col_mix, col_util = st.columns([1.0, 1.15])
 
+        fig_cache = st.session_state.setdefault("comb_figure_cache", {})
+        cur_disp_fp = st.session_state.get("comb_dispatch_fp")
+
         with col_mix:
             st.markdown("**a) Electricity Supply Mix**")
-            fig_pie = create_supply_mix_pie_figure(diag, height=340)
+            fig_pie = get_or_build_figure(
+                fig_cache,
+                "supply_mix_pie",
+                (cur_disp_fp, 340),
+                lambda: create_supply_mix_pie_figure(diag, height=340),
+            )
             st.plotly_chart(
                 fig_pie,
                 use_container_width=True,
@@ -253,7 +262,12 @@ def render_supply_mix_and_utilization_overview(
 
         with col_util:
             st.markdown("**b) Component Utilization & Right-Sizing Check**")
-            fig_bars = create_component_utilization_bars_figure(diag, height=340)
+            fig_bars = get_or_build_figure(
+                fig_cache,
+                "component_util_bars",
+                (cur_disp_fp, 340),
+                lambda: create_component_utilization_bars_figure(diag, height=340),
+            )
             st.plotly_chart(
                 fig_bars,
                 use_container_width=True,

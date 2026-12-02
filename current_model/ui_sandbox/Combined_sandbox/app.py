@@ -26,6 +26,13 @@ for _p in (_WORKSPACE_DIR, _PROJECT_ROOT, _UI_SANDBOX_DIR):
     if _p not in sys.path:
         sys.path.insert(0, _p)
 
+_stale_views = sys.modules.get("ui_sandbox.Combined_sandbox.views") or sys.modules.get(
+    "current_model.ui_sandbox.Combined_sandbox.views"
+)
+if _stale_views is not None and not hasattr(_stale_views, "render_scenario_persistence_header"):
+    for _mod_name in [m for m in list(sys.modules.keys()) if "Combined_sandbox" in m]:
+        del sys.modules[_mod_name]
+
 try:
     from ui_sandbox.Combined_sandbox.views import (
         apply_custom_styles,
@@ -46,6 +53,7 @@ try:
         render_subtab6_financials,
         render_subtab7_scenario_comparison,
         render_level3_permanent_master_output,
+        render_scenario_persistence_header,
     )
 except ModuleNotFoundError as _exc:
     if not (_exc.name or "").startswith("ui_sandbox"):
@@ -69,6 +77,7 @@ except ModuleNotFoundError as _exc:
         render_subtab6_financials,
         render_subtab7_scenario_comparison,
         render_level3_permanent_master_output,
+        render_scenario_persistence_header,
     )
 
 
@@ -81,10 +90,8 @@ def main() -> None:
     apply_custom_styles()
     _init_session_defaults()
 
-    st.markdown("### :material/hub: Combined System")
-    st.caption("Grid + Solar + Battery + Generator")
-
     load_series, load_label = _get_active_load_series()
+    render_scenario_persistence_header(load_series, load_label)
 
     # LEVEL 1: System Overview Bar (Top)
     render_level1_overview_bar(load_series, load_label)

@@ -693,14 +693,19 @@ def _render_restored_inspection_controls_fragment(
     plot_pwr_cols = other_cols if other_cols else [total_col]
 
     st.subheader("3. Load Profile Chart")
-    fig = create_csv_inspector_figure(
-        df_clean=df_clean,
-        file_name=file_name,
-        selected_power_cols=plot_pwr_cols,
-        total_col=total_col,
-        peak_kw=kpis.peak_kw,
-        grid_limit_kw=grid_limit_kw,
-    )
+    fig_sig = (file_name, len(df_clean), tuple(df_clean.columns), grid_limit_kw)
+    restored_fig_cache = st.session_state.get("comb_tab1_restored_fig_cache")
+    if isinstance(restored_fig_cache, tuple) and len(restored_fig_cache) == 2 and restored_fig_cache[0] == fig_sig:
+        fig = restored_fig_cache[1]
+    else:
+        fig = create_csv_inspector_figure(
+            df_clean=df_clean,
+            file_name=file_name,
+            selected_power_cols=plot_pwr_cols,
+            total_col=total_col,
+            peak_kw=kpis.peak_kw,
+            grid_limit_kw=grid_limit_kw,
+        )
     st.plotly_chart(
         fig,
         use_container_width=True,

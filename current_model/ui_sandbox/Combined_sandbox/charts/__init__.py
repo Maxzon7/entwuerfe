@@ -53,3 +53,13 @@ from .scenario_profile_charts import (
     create_ab_load_profile_overlay_figure,
     sync_side_by_side_yaxis,
 )
+from .figure_cache import (
+    FIGURE_CACHE_MAX_ENTRIES,
+    make_figure_cache_key,
+    get_or_build_figure,
+    build_financial_chart_fp,
+    build_snapshot_chart_sig,
+    serialize_figure_cache_to_json_map,
+    deserialize_figure_cache_from_json_map,
+    prebuild_scenario_figures,
+)

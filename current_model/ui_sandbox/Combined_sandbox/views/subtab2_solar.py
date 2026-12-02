@@ -11,6 +11,7 @@ from .state_and_helpers import (
     folium,
     st_folium,
     fmt_num,
+    DEFAULT_POWERFLOW_COLORS,
     search_locations_open_meteo,
     LoadSeries2025,
     SOLAR_SITE_PRESETS,
@@ -21,9 +22,13 @@ from .state_and_helpers import (
     compute_synced_solar_pair,
     render_kpi_card,
     create_solar_production_figure,
+    get_or_build_figure,
     extract_standalone_solar_phase_events,
     summarize_solar_window_energy,
     normalize_date_range_input,
+    _load_fingerprint,
+    _physical_sys_tuple,
+    _rules_tuple,
     _activate_module_callback,
     _apply_solar_quick_share,
 )
@@ -93,6 +98,7 @@ def _render_solar_production_fragment(
     cur_sys: CombinedSystemConfig,
     solar_deriv,
     is_active: bool,
+    dispatch_fp=None,
 ) -> None:
     """Renders standalone, consumption-independent Solar Production KPIs and comparison chart."""
     if not is_active:
@@ -154,12 +160,19 @@ def _render_solar_production_fragment(
             status="default",
         )
 
-    fig_prod = create_solar_production_figure(
-        timestamps=timestamps,
-        solar_production_kw=prod_summary["solar_production_kw"],
-        solar_potential_kw=prod_summary["solar_potential_kw"],
-        inverter_ac_kw=inv_kw,
-        color_overrides=st.session_state.get("comb_powerflow_colors"),
+    pf_colors = dict(st.session_state.get("comb_powerflow_colors") or DEFAULT_POWERFLOW_COLORS)
+    fig_cache = st.session_state.setdefault("comb_figure_cache", {})
+    fig_prod = get_or_build_figure(
+        fig_cache,
+        "subtab2_solar_production",
+        (dispatch_fp, tuple(sorted(pf_colors.items()))),
+        lambda: create_solar_production_figure(
+            timestamps=timestamps,
+            solar_production_kw=prod_summary["solar_production_kw"],
+            solar_potential_kw=prod_summary["solar_potential_kw"],
+            inverter_ac_kw=inv_kw,
+            color_overrides=pf_colors,
+        ),
     )
     st.plotly_chart(
         fig_prod,
@@ -770,11 +783,17 @@ def render_subtab2_solar(load_series: LoadSeries2025) -> None:
                 )
 
         with st.expander("Solar Production", expanded=False, icon=":material/solar_power:"):
+            cur_dispatch_fp = (
+                _load_fingerprint(load_series),
+                _physical_sys_tuple(cur_sys),
+                _rules_tuple(st.session_state["comb_rules_cfg"]),
+            )
             _render_solar_production_fragment(
                 timestamps=load_series.timestamps,
                 cur_sys=cur_sys,
                 solar_deriv=solar_deriv,
                 is_active=is_active,
+                dispatch_fp=cur_dispatch_fp,
             )
 
         with st.expander("How Solar Sizing & Weather Data Work", expanded=False, icon=":material/help_outline:"):

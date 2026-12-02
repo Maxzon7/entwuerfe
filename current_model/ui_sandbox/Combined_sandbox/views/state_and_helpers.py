@@ -35,12 +35,16 @@ try:
     from ui.common.styles import apply_custom_styles
     from ui.common.cards import render_kpi_card
     from core.csv_parser import read_raw_content, parse_csv_content, detect_suggested_columns
+    from core.metrics_engine import compute_load_profile_kpis
     from core.solar_engine import search_locations_open_meteo
+    from ui.common.session_utils import detect_load_profile_gaps
 except ImportError:
     from current_model.ui.common.styles import apply_custom_styles
     from current_model.ui.common.cards import render_kpi_card
     from current_model.core.csv_parser import read_raw_content, parse_csv_content, detect_suggested_columns
+    from current_model.core.metrics_engine import compute_load_profile_kpis
     from current_model.core.solar_engine import search_locations_open_meteo
+    from current_model.ui.common.session_utils import detect_load_profile_gaps
 
 try:
     from ui_sandbox.Currentsituation_sandbox.engine.config_and_models import LoadSeries2025
@@ -135,9 +139,21 @@ from ..combined_sandbox_engine import (
     compute_incremental_bwl_evaluation,
     build_segmented_comparison_tables,
     snapshot_to_sim_view,
+    SCENARIO_FILE_EXT,
+    build_scenario_bundle_bytes,
+    load_scenario_bundle_bytes,
+    sanitize_scenario_filename,
+    list_library_scenarios,
+    save_bundle_to_library,
+    load_bundle_from_library,
+    delete_bundle_from_library,
 )
 from ..combined_charts import (
     DEFAULT_POWERFLOW_COLORS,
+    make_figure_cache_key,
+    get_or_build_figure,
+    build_financial_chart_fp,
+    build_snapshot_chart_sig,
     create_consumption_baseline_figure,
     create_combined_dispatch_soc_figure,
     create_phase_focus_preview_figure,
@@ -190,6 +206,8 @@ def _init_session_defaults() -> None:
         st.session_state["comb_fin_cfg"] = CombinedFinancialConfig()
     if "comb_saved_scenarios" not in st.session_state:
         st.session_state["comb_saved_scenarios"] = {}
+    if "comb_figure_cache" not in st.session_state:
+        st.session_state["comb_figure_cache"] = {}
 
     for _pending_key in (
         "comb_pending_mix_widget_sync",

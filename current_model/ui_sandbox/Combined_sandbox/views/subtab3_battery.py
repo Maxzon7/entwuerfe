@@ -19,6 +19,7 @@ from .state_and_helpers import (
     compute_dual_battery_sizing,
     compute_battery_coverage_curve,
     create_battery_coverage_figure,
+    get_or_build_figure,
     refresh_bottleneck_table_configured_status,
     determine_smart_modular_units,
     _load_fingerprint,
@@ -413,7 +414,14 @@ def _render_battery_reference_fragment(
                         "Verify battery cell continuous C-rate suitability or select higher coverage."
                     )
 
-                fig_cov = create_battery_coverage_figure(cov_res, selected_coverage_pct=selected_cov)
+                fig_cache = st.session_state.setdefault("comb_figure_cache", {})
+                cur_cov_fp = st.session_state.get("comb_bess_cov_fp")
+                fig_cov = get_or_build_figure(
+                    fig_cache,
+                    "subtab3_bess_coverage",
+                    (cur_cov_fp, round(float(selected_cov), 1)),
+                    lambda: create_battery_coverage_figure(cov_res, selected_coverage_pct=selected_cov),
+                )
                 st.plotly_chart(fig_cov, use_container_width=True, key="comb_bess_cov_tradeoff_chart")
 
                 st.dataframe(cov_res.summary_table_df, use_container_width=True, hide_index=True)

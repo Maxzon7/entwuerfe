@@ -20,6 +20,8 @@ from .state_and_helpers import (
     create_financial_tco_trajectory_figure,
     create_financial_waterfall_bridge_figure,
     create_financial_monthly_cashflow_figure,
+    get_or_build_figure,
+    build_financial_chart_fp,
     _activate_module_callback,
 )
 from .subtab5_mix_and_rules import render_supply_mix_and_utilization_overview
@@ -57,14 +59,16 @@ def _render_financial_chart_gallery_fragment(sim_res) -> None:
             label_visibility="collapsed",
         )
 
+        fig_cache = st.session_state.setdefault("comb_figure_cache", {})
+        fin_fp = build_financial_chart_fp(sim_res)
         if gallery_choice == "15-Year Cumulative TCO & Break-Even Trajectory":
-            fig_fin = create_financial_tco_trajectory_figure(sim_res)
+            fig_fin = get_or_build_figure(fig_cache, "fin_tco_15y", fin_fp, lambda: create_financial_tco_trajectory_figure(sim_res))
         elif gallery_choice == "Annual Cost Bridge (Waterfall)":
-            fig_fin = create_financial_waterfall_bridge_figure(sim_res)
+            fig_fin = get_or_build_figure(fig_cache, "fin_waterfall", fin_fp, lambda: create_financial_waterfall_bridge_figure(sim_res))
         elif gallery_choice == "4-Pillar Annual Cost Comparison":
-            fig_fin = create_financial_cost_comparison_figure(sim_res)
+            fig_fin = get_or_build_figure(fig_cache, "fin_cost_comp", fin_fp, lambda: create_financial_cost_comparison_figure(sim_res))
         else:
-            fig_fin = create_financial_monthly_cashflow_figure(sim_res)
+            fig_fin = get_or_build_figure(fig_cache, "fin_monthly_cf", fin_fp, lambda: create_financial_monthly_cashflow_figure(sim_res))
 
         st.plotly_chart(
             fig_fin,

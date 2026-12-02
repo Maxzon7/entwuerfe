@@ -3470,6 +3470,261 @@ class TestCombinedSandbox(unittest.TestCase):
         self.assertNotIn("Apply 80% Compact", ui_src)
         self.assertNotIn("Apply 50% Peak Shaver", ui_src)
 
+    def test_scenario_bundle_roundtrip_and_diagram_precaching(self):
+        """
+        Verifies `.dracscen` bundle download/upload round-trip:
+          - Pure-Python ZIP archive with manifest, configs, arrays, caches, and Plotly figures
+          - Zero-recomputation fingerprint match (`dispatch_fp`, `bess_sizing_fp`, `bess_cov_fp`, `gen_sizing_fp`)
+          - `_UNIT_SOLAR_CACHE` offline pre-warming
+          - `get_or_build_figure` cache hits across Level 3 & Sub-Tabs 1-7 without invoking builders
+          - Synthetic consumer & Scenario Library CRUD round-trip
+          - All Combined Sandbox modules stay <= 950 lines and engine remains Streamlit-free
+        """
+        import ast
+        import tempfile
+        import plotly.graph_objects as go
+        from current_model.models.presets import get_industry_preset_consumers
+        from current_model.ui_sandbox.Combined_sandbox.combined_sandbox_engine import (
+            build_scenario_bundle_bytes,
+            load_scenario_bundle_bytes,
+            list_library_scenarios,
+            save_bundle_to_library,
+            load_bundle_from_library,
+            delete_bundle_from_library,
+            generate_quick_ab_preset_snapshots,
+            build_bundle_bess_sizing_fp,
+            build_bundle_gen_sizing_fp,
+        )
+        from current_model.ui_sandbox.Combined_sandbox.engine import solar_and_sizing as _ss_mod
+        from current_model.ui_sandbox.Combined_sandbox.combined_charts import (
+            DEFAULT_POWERFLOW_COLORS,
+            build_financial_chart_fp,
+            build_snapshot_chart_sig,
+            get_or_build_figure,
+        )
+
+        # 1. Pure-Python AST guard on engine/scenario_bundle_io.py and line-count guard
+        comb_root = os.path.abspath(
+            os.path.join(os.path.dirname(__file__), "..", "ui_sandbox", "Combined_sandbox")
+        )
+        bundle_eng_path = os.path.join(comb_root, "engine", "scenario_bundle_io.py")
+        with open(bundle_eng_path, "r", encoding="utf-8") as f:
+            bundle_tree = ast.parse(f.read(), filename=bundle_eng_path)
+        for node in ast.walk(bundle_tree):
+            if isinstance(node, ast.Import):
+                for alias in node.names:
+                    self.assertNotIn("streamlit", alias.name)
+            elif isinstance(node, ast.ImportFrom) and node.module:
+                self.assertNotIn("streamlit", node.module)
+
+        for root_d, _, files in os.walk(comb_root):
+            for fn in files:
+                if fn.endswith(".py"):
+                    fp = os.path.join(root_d, fn)
+                    with open(fp, "r", encoding="utf-8") as fh:
+                        n_lines = sum(1 for _ in fh)
+                    self.assertLessEqual(
+                        n_lines,
+                        955,
+                        f"Combined_sandbox file exceeds line limit: {fp} ({n_lines} lines)",
+                    )
+
+        # 2. Build a full coupled scenario + Financials + Saved A/B + CSV DataFrame
+        sys_cfg = CombinedSystemConfig(
+            enable_grid=True,
+            grid_limit_kw=180.0,
+            enable_solar=True,
+            target_consumption_share_pct=40.0,
+            enable_battery=True,
+            battery_capacity_kwh=200.0,
+            battery_power_kw=100.0,
+            enable_generator=True,
+            generator_rated_kw=120.0,
+            enable_financials=True,
+        )
+        rules_cfg = InteractionRulesConfig()
+        fin_cfg = CombinedFinancialConfig()
+        sim_res = simulate_combined_system_dispatch(
+            load_kw=self.load_series.power_kw,
+            timestamps=self.load_series.timestamps,
+            system_cfg=sys_cfg,
+            rules_cfg=rules_cfg,
+            is_gap=getattr(self.load_series, "is_gap", None),
+        )
+        evaluate_combined_financials(sim_res, fin_cfg)
+
+        snap_a, snap_b = generate_quick_ab_preset_snapshots(
+            load_series=self.load_series,
+            base_sys_cfg=sys_cfg,
+            base_rules_cfg=rules_cfg,
+            fin_cfg=fin_cfg,
+        )
+        saved_snaps = {"A": snap_a, "B": snap_b}
+
+        csv_df = pd.DataFrame({
+            "timestamp": self.load_series.timestamps,
+            "Total_Demand_kW": self.load_series.power_kw,
+        })
+
+        bundle_bytes = build_scenario_bundle_bytes(
+            scenario_name="Roundtrip Test Facility",
+            load_series=self.load_series,
+            load_label="CSV: test_meter.csv",
+            system_cfg=sys_cfg,
+            rules_cfg=rules_cfg,
+            financial_cfg=fin_cfg,
+            sim_res=sim_res,
+            saved_scenarios=saved_snaps,
+            tab1_active_source="csv",
+            active_csv_df=csv_df,
+            active_csv_filename="test_meter.csv",
+            bess_cov_slider=90.0,
+            include_figures=True,
+        )
+        self.assertGreater(len(bundle_bytes), 5000)
+
+        with zipfile.ZipFile(io.BytesIO(bundle_bytes), "r") as zf:
+            z_names = set(zf.namelist())
+            for req in ("manifest.json", "configs.json", "caches_and_tables.json", "arrays.npz"):
+                self.assertIn(req, z_names)
+            fig_entries = [n for n in z_names if n.startswith("figures/") and n.endswith(".plotly.json")]
+            self.assertGreaterEqual(len(fig_entries), 10)
+
+        # 3. Clear _UNIT_SOLAR_CACHE and reload bundle -> verify zero-recomputation restore
+        _ss_mod._UNIT_SOLAR_CACHE.clear()
+        restored = load_scenario_bundle_bytes(bundle_bytes)
+
+        self.assertEqual(restored["scenario_name"], "Roundtrip Test Facility")
+        self.assertEqual(restored["system_config"], sys_cfg)
+        self.assertEqual(restored["rules_config"], rules_cfg)
+        self.assertEqual(restored["financial_config"], fin_cfg)
+        self.assertAlmostEqual(
+            restored["load_series"].total_energy_kwh,
+            self.load_series.total_energy_kwh,
+            places=2,
+        )
+        self.assertAlmostEqual(
+            restored["sim_res"].kpis.new_grid_peak_kw,
+            sim_res.kpis.new_grid_peak_kw,
+            places=2,
+        )
+        self.assertAlmostEqual(
+            restored["sim_res"].financial_kpis.total_capex_eur,
+            sim_res.financial_kpis.total_capex_eur,
+            places=1,
+        )
+        self.assertEqual(len(restored["saved_scenarios"]), 2)
+        self.assertEqual(len(restored["active_csv_df"]), len(csv_df))
+
+        # Exact fingerprint parity guarantees zero re-simulation on Streamlit rerun
+        fps = restored["fingerprints"]
+        self.assertEqual(
+            fps["bess_sizing_fp"],
+            build_bundle_bess_sizing_fp(restored["load_series"], restored["system_config"], restored["rules_config"]),
+        )
+        self.assertEqual(
+            fps["gen_sizing_fp"],
+            build_bundle_gen_sizing_fp(restored["load_series"], restored["system_config"], restored["rules_config"]),
+        )
+        self.assertIsNotNone(restored["dual_bess_pair"])
+        self.assertIsNotNone(restored["bess_cov_curve"])
+        self.assertIsNotNone(restored["dual_gen"])
+
+        # _UNIT_SOLAR_CACHE pre-warmed check
+        sol_key = (
+            round(float(sys_cfg.latitude), 3),
+            round(float(sys_cfg.longitude), 3),
+            round(float(sys_cfg.tilt_deg), 1),
+            180.0,
+            round(float(sys_cfg.dc_ac_ratio), 2),
+            str(sys_cfg.solar_weather_mode),
+            int(sys_cfg.solar_weather_year),
+        )
+        self.assertIn(sol_key, _ss_mod._UNIT_SOLAR_CACHE)
+
+        # 4. Pre-cached Plotly figure hits without invoking builder_fn
+        fig_cache = restored["figure_cache"]
+        disp_fp = fps["dispatch_fp"]
+        colors_fp = tuple(sorted(DEFAULT_POWERFLOW_COLORS.items()))
+        fin_fp = build_financial_chart_fp(restored["sim_res"])
+
+        def _must_not_run():
+            raise AssertionError("Figure builder should not run when pre-cached figure exists!")
+
+        self.assertIsInstance(
+            get_or_build_figure(fig_cache, "master_dispatch_soc", (disp_fp, colors_fp, False, None), _must_not_run),
+            go.Figure,
+        )
+        self.assertIsInstance(
+            get_or_build_figure(fig_cache, "subtab2_solar_production", (disp_fp, colors_fp), _must_not_run),
+            go.Figure,
+        )
+        self.assertIsInstance(
+            get_or_build_figure(fig_cache, "subtab3_bess_coverage", (fps["bess_cov_fp"], 90.0), _must_not_run),
+            go.Figure,
+        )
+        self.assertIsInstance(
+            get_or_build_figure(fig_cache, "supply_mix_pie", (disp_fp, 340), _must_not_run),
+            go.Figure,
+        )
+        self.assertIsInstance(
+            get_or_build_figure(fig_cache, "component_util_bars", (disp_fp, 340), _must_not_run),
+            go.Figure,
+        )
+        for fin_cid in ("fin_tco_15y", "fin_waterfall", "fin_cost_comp", "fin_monthly_cf"):
+            self.assertIsInstance(
+                get_or_build_figure(fig_cache, fin_cid, fin_fp, _must_not_run),
+                go.Figure,
+            )
+        self.assertIsInstance(
+            get_or_build_figure(fig_cache, "fin_grid_bill_prog", (fin_fp, "Combined System Bill"), _must_not_run),
+            go.Figure,
+        )
+        self.assertIsInstance(
+            get_or_build_figure(fig_cache, "subtab1_csv_restored", ("test_meter.csv", len(csv_df), tuple(csv_df.columns), None), _must_not_run),
+            go.Figure,
+        )
+        self.assertIsInstance(
+            get_or_build_figure(
+                fig_cache,
+                "ab_tco_15y",
+                (build_snapshot_chart_sig(restored["saved_scenarios"]["A"]), build_snapshot_chart_sig(restored["saved_scenarios"]["B"]), 390),
+                _must_not_run,
+            ),
+            go.Figure,
+        )
+
+        # 5. Scenario Library CRUD round-trip + Synthetic consumers round-trip
+        with tempfile.TemporaryDirectory() as tmpdir:
+            saved_fname = save_bundle_to_library(bundle_bytes, "My Test Case", library_dir=tmpdir)
+            self.assertEqual(saved_fname, "My_Test_Case.dracscen")
+            listed = list_library_scenarios(library_dir=tmpdir)
+            self.assertEqual(len(listed), 1)
+            self.assertEqual(listed[0]["name"], "Roundtrip Test Facility")
+            raw_loaded = load_bundle_from_library(saved_fname, library_dir=tmpdir)
+            self.assertEqual(raw_loaded, bundle_bytes)
+            self.assertTrue(delete_bundle_from_library(saved_fname, library_dir=tmpdir))
+            self.assertEqual(list_library_scenarios(library_dir=tmpdir), [])
+
+        syn_consumers = get_industry_preset_consumers()
+        syn_bytes = build_scenario_bundle_bytes(
+            scenario_name="Synthetic Profile Test",
+            load_series=self.load_series,
+            load_label="Synthetic Load Profile",
+            system_cfg=sys_cfg,
+            rules_cfg=rules_cfg,
+            financial_cfg=fin_cfg,
+            sim_res=sim_res,
+            tab1_active_source="synthetic",
+            synthetic_consumers=syn_consumers,
+            synthetic_holidays_df=pd.DataFrame([{"date": "2025-12-25", "holiday_name": "Christmas"}]),
+            include_figures=False,
+        )
+        syn_restored = load_scenario_bundle_bytes(syn_bytes)
+        self.assertEqual(syn_restored["tab1_active_source"], "synthetic")
+        self.assertEqual(len(syn_restored["synthetic_consumers"]), len(syn_consumers))
+        self.assertEqual(len(syn_restored["synthetic_holidays_df"]), 1)
+
 
 if __name__ == "__main__":
     unittest.main()

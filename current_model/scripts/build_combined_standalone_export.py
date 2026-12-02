@@ -724,6 +724,8 @@ DRACBV_energy simulator/
 │   │   │   ├── financial_engine.py             # 4-Pillar & Single-Utility bills & congestion lock
 │   │   │   ├── scenario_comparison_engine.py   # Compact `float32` A/B snapshots & restore sync
 │   │   │   ├── scenario_tables_and_profiles.py # 5 scenario comparison ledger tables & adapters
+│   │   │   ├── scenario_bundle_io.py           # `.dracscen` instant bundle & library I/O
+│   │   │   ├── scenario_bundle_serializers.py  # Pure-Python JSON/DataFrame/Snapshot serializers
 │   │   │   ├── bess_phase_events.py            # Battery charge/discharge contiguous event extractor
 │   │   │   └── solar_phase_events.py           # Solar direct/export contiguous event extractor
 │   │   │
@@ -734,11 +736,13 @@ DRACBV_energy simulator/
 │   │   │   ├── financial_overview_charts.py    # 15Y TCO, waterfall bridge & monthly cashflow
 │   │   │   ├── financial_isolated_charts.py    # DSO, Supplier, Tax, Solar, BESS & Gen sub-charts
 │   │   │   ├── scenario_comparison_charts.py   # Multi-scenario bar/trajectory comparison figures
-│   │   │   └── scenario_profile_charts.py      # WebGL profile overlay & `sync_side_by_side_yaxis`
+│   │   │   ├── scenario_profile_charts.py      # WebGL profile overlay & `sync_side_by_side_yaxis`
+│   │   │   └── figure_cache.py                 # Fingerprint-keyed Plotly figure cache & pre-builder
 │   │   │
 │   │   ├── views/                              # 3-Level Streamlit UI panels & `@st.fragment` blocks
 │   │   │   ├── __init__.py
 │   │   │   ├── state_and_helpers.py            # Session state schema, cache keys & widget sync
+│   │   │   ├── scenario_persistence_bar.py     # Top-header `.dracscen` Save / Load Scenario UI
 │   │   │   ├── level1_overview_bar.py          # Top bar: Grid Limit (kW), Peak Load & switches
 │   │   │   ├── subtab1_consumption.py          # 1-Click scenarios + CSV/Synthetic load ingestion
 │   │   │   ├── subtab2_solar.py                # GPS search, Folium map & PV sizing form

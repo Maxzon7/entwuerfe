@@ -130,3 +130,22 @@ from .scenario_tables_and_profiles import (
     build_segmented_comparison_tables,
     snapshot_to_sim_view,
 )
+from .scenario_bundle_io import (
+    SCENARIO_BUNDLE_FORMAT,
+    SCENARIO_BUNDLE_VERSION,
+    SCENARIO_FILE_EXT,
+    DEFAULT_SAVED_SCENARIOS_DIR,
+    build_bundle_rules_tuple,
+    build_bundle_physical_sys_tuple,
+    build_bundle_bess_sizing_fp,
+    build_bundle_bess_cov_fp,
+    build_bundle_gen_sizing_fp,
+    inject_unit_solar_cache_entry,
+    build_scenario_bundle_bytes,
+    load_scenario_bundle_bytes,
+    sanitize_scenario_filename,
+    list_library_scenarios,
+    save_bundle_to_library,
+    load_bundle_from_library,
+    delete_bundle_from_library,
+)
