@@ -54,6 +54,7 @@ from .engine import (
     BatteryCoveragePoint,
     BatteryCoverageCurveResult,
     compute_battery_coverage_curve,
+    evaluate_bess_recharge_power_check,
     _fast_combined_dispatch_kernel,
     _execute_coupled_dispatch_arrays,
     _calibrate_coupled_bess_capacity_kwh,

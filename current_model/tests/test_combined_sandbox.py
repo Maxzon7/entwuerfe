@@ -210,7 +210,7 @@ class TestCombinedSandbox(unittest.TestCase):
         """Verifies that standalone BESS (enable_solar=False) operates strictly as peak_shaving_only,
         recharges from grid headroom, and does not drain to 30% reserve into normal load."""
         from current_model.ui_sandbox.Combined_sandbox.combined_sandbox_engine import ENGINE_VERSION
-        self.assertEqual(ENGINE_VERSION, "13.7")
+        self.assertEqual(ENGINE_VERSION, "13.8")
 
         cfg = CombinedSystemConfig(
             grid_limit_kw=180.0,
@@ -643,9 +643,125 @@ class TestCombinedSandbox(unittest.TestCase):
         # Usable energy must be less than or equal to gross capacity
         self.assertLessEqual(dual_bess.standalone_usable_kwh, dual_bess.standalone_100_kwh)
         self.assertLessEqual(dual_bess.coupled_usable_kwh, dual_bess.coupled_100_kwh)
-        # 100% capacity should be ceil-rounded
-        self.assertEqual(dual_bess.standalone_100_kwh, float(np.ceil(dual_bess.standalone_100_kwh)))
-        self.assertEqual(dual_bess.coupled_100_kwh, float(np.ceil(dual_bess.coupled_100_kwh)))
+        # 100% capacity should be 0.1 kWh ceil-rounded and sufficient for zero overload
+        self.assertEqual(dual_bess.standalone_100_kwh, round(dual_bess.standalone_100_kwh, 1))
+        self.assertEqual(dual_bess.coupled_100_kwh, round(dual_bess.coupled_100_kwh, 1))
+        cfg_check = CombinedSystemConfig(
+            grid_limit_kw=140.0,
+            enable_solar=True,
+            solar_kwp=50.0,
+            enable_battery=True,
+            battery_capacity_kwh=dual_bess.coupled_100_kwh,
+            battery_power_kw=dual_bess.coupled_100_kw,
+        )
+        res_check = simulate_combined_system_dispatch(self.load_kw, self.timestamps, cfg_check, rules)
+        self.assertTrue(res_check.kpis.grid_limit_met)
+
+    def test_bess_sandbox_exact_sizing_and_headroom_parity(self):
+        """Verifies 1:1 parity between BESS_sandbox (Excel-verified reference) and Combined_sandbox BESS sizing/physics."""
+        from current_model.models.bess import BESSConfig
+        from current_model.ui_sandbox.BESS_sandbox.sandbox_bess_engine import (
+            calculate_excel_bess_sizing_and_diagnostics,
+            evaluate_comprehensive_bottlenecks,
+            simulate_sandbox_bess_dispatch,
+        )
+        from current_model.ui_sandbox.Combined_sandbox.combined_sandbox_engine import (
+            evaluate_bess_recharge_power_check,
+        )
+
+        grid_limit = 140.0
+        cfg = CombinedSystemConfig(
+            grid_limit_kw=grid_limit,
+            enable_solar=False,
+            enable_battery=True,
+            enable_generator=False,
+        )
+        # CombinedSystemConfig defaults must match BESSConfig defaults (95% SoC Max, 90% RTE)
+        self.assertEqual(cfg.min_soc_pct, 10.0)
+        self.assertEqual(cfg.max_soc_pct, 95.0)
+        self.assertEqual(cfg.round_trip_efficiency_pct, 90.0)
+
+        rules = InteractionRulesConfig()
+        dual_bess = compute_dual_battery_sizing(
+            load_kw=self.load_kw,
+            system_cfg=cfg,
+            rules_cfg=rules,
+        )
+
+        excel_diag = calculate_excel_bess_sizing_and_diagnostics(
+            load_series=self.load_kw,
+            grid_limit_kw=grid_limit,
+            round_trip_efficiency_pct=cfg.round_trip_efficiency_pct,
+            soc_min_pct=cfg.min_soc_pct,
+            soc_max_pct=cfg.max_soc_pct,
+            step_hours=0.25,
+        )
+        bess_ref_cfg = BESSConfig(
+            capacity_kwh=excel_diag.min_required_gross_kwh,
+            unit_count=1,
+            unit_capacity_kwh=excel_diag.min_required_gross_kwh,
+            max_charge_power_kw=excel_diag.min_required_discharge_kw,
+            max_discharge_power_kw=excel_diag.min_required_discharge_kw,
+            round_trip_efficiency_pct=cfg.round_trip_efficiency_pct,
+            soc_min_pct=cfg.min_soc_pct,
+            soc_max_pct=cfg.max_soc_pct,
+            initial_soc_pct=cfg.max_soc_pct,
+            dispatch_strategy="peak_shaving",
+            peak_shaving_threshold_kw=grid_limit,
+        )
+        audit_ref = evaluate_comprehensive_bottlenecks(
+            load_series=self.load_kw,
+            grid_limit_kw=grid_limit,
+            bess_config=bess_ref_cfg,
+            step_hours=0.25,
+        )
+        audit_headroom = next(c for c in audit_ref.checks if c.key == "grid_headroom")
+
+        self.assertLessEqual(abs(excel_diag.min_required_discharge_kw - dual_bess.standalone_100_kw), 0.1)
+        self.assertLessEqual(abs(excel_diag.min_required_discharge_kw - dual_bess.coupled_100_kw), 0.1)
+        self.assertLessEqual(abs(excel_diag.min_required_gross_kwh - dual_bess.standalone_100_kwh), 0.1)
+        self.assertLessEqual(abs(excel_diag.min_required_gross_kwh - dual_bess.coupled_100_kwh), 0.1)
+        self.assertLessEqual(abs(audit_headroom.configured_value - dual_bess.standalone_recharge_headroom_kwh), 1.0)
+        self.assertLessEqual(abs(audit_headroom.required_value - dual_bess.standalone_required_recharge_kwh), 1.0)
+        self.assertLessEqual(abs(excel_diag.worst_cluster_duration_hours - dual_bess.standalone_cluster_duration_hrs), 0.25)
+
+        pass_rech, req_rech_kw = evaluate_bess_recharge_power_check(
+            net_load_kw=self.load_kw,
+            grid_limit_kw=grid_limit,
+            configured_kwh=dual_bess.coupled_100_kwh,
+            configured_charge_kw=dual_bess.coupled_100_kw,
+            required_ideal_gross_kwh=dual_bess.coupled_100_kwh,
+            min_soc_pct=cfg.min_soc_pct,
+            max_soc_pct=cfg.max_soc_pct,
+            round_trip_efficiency_pct=cfg.round_trip_efficiency_pct,
+        )
+        self.assertTrue(pass_rech)
+        self.assertGreater(req_rech_kw, 0.0)
+
+        # Verify dispatch EFC & zero overload match BESS_sandbox with identical configured hardware
+        test_kwh = round(excel_diag.min_required_gross_kwh + 5.0, 1)
+        test_kw = round(excel_diag.min_required_discharge_kw + 5.0, 1)
+        df_sb = pd.DataFrame({"timestamp": self.timestamps, "Total_Demand_kW": self.load_kw})
+        bess_sim_cfg = BESSConfig(
+            capacity_kwh=test_kwh,
+            unit_count=1,
+            unit_capacity_kwh=test_kwh,
+            max_charge_power_kw=test_kw,
+            max_discharge_power_kw=test_kw,
+            round_trip_efficiency_pct=90.0,
+            soc_min_pct=10.0,
+            soc_max_pct=95.0,
+            initial_soc_pct=95.0,
+            dispatch_strategy="peak_shaving",
+            peak_shaving_threshold_kw=grid_limit,
+        )
+        sb_res = simulate_sandbox_bess_dispatch(bess_sim_cfg, df_sb, grid_limit_kw=grid_limit, step_hours=0.25)
+
+        cfg.battery_capacity_kwh = test_kwh
+        cfg.battery_power_kw = test_kw
+        comb_res = simulate_combined_system_dispatch(self.load_kw, self.timestamps, cfg, rules)
+        self.assertTrue(comb_res.kpis.grid_limit_met)
+        self.assertLessEqual(abs(sb_res.kpis.equivalent_full_cycles - comb_res.kpis.battery_equivalent_cycles), 0.2)
 
     def test_generator_diagnostic_metrics(self):
         """Verifies generator dual sizing returns energy, runtime, longest continuous run, and recommended fuel tank."""
@@ -860,8 +976,8 @@ class TestCombinedSandbox(unittest.TestCase):
         self.assertIsNotNone(fig.layout.yaxis3)
         self.assertEqual(fig.layout.yaxis3.title.text, "Stored (kWh)")
 
-        # Verify ENGINE_VERSION is 13.7 and WebGL trace Y-arrays use float32
-        self.assertEqual(ENGINE_VERSION, "13.7")
+        # Verify ENGINE_VERSION is 13.8 and WebGL trace Y-arrays use float32
+        self.assertEqual(ENGINE_VERSION, "13.8")
         for trace in fig.data:
             if hasattr(trace, "y") and isinstance(trace.y, np.ndarray):
                 self.assertEqual(trace.y.dtype, np.float32)

@@ -54,6 +54,7 @@ from .bess_coverage_tradeoff import (
     BatteryCoveragePoint,
     BatteryCoverageCurveResult,
     compute_battery_coverage_curve,
+    evaluate_bess_recharge_power_check,
 )
 from .dispatch_simulation import (
     _fast_combined_dispatch_kernel,

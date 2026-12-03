@@ -297,7 +297,6 @@ def _cluster_deficit_kernel(
             curr_cluster_steps += 1
             if cum_def > max_cum_def:
                 max_cum_def = cum_def
-            if curr_cluster_steps > worst_cluster_steps:
                 worst_cluster_steps = curr_cluster_steps
         elif cum_def > 0.0:
             av = avail_rech_kw_arr[i]
@@ -308,8 +307,6 @@ def _cluster_deficit_kernel(
                 curr_cluster_steps = 0
             else:
                 curr_cluster_steps += 1
-                if curr_cluster_steps > worst_cluster_steps:
-                    worst_cluster_steps = curr_cluster_steps
 
     return max_cum_def, worst_cluster_steps
 
@@ -325,14 +322,14 @@ def _evaluate_bess_criteria_for_profile(
     allow_grid_recharge: bool = True,
     step_hours: float = 0.25,
     is_gap: Optional[np.ndarray] = None,
-) -> Tuple[float, float, float, float, float, str, float, float]:
+) -> Tuple[float, float, float, float, float, str, float, float, float]:
     """
     Evaluates the 4 physical BESS sizing criteria on a given net load profile:
       1. Peak Discharge Power (kW)
       2. Single Peak Event Gross Energy (kWh)
       3. Multi-Day Cluster Gross Energy (kWh)
       4. Available Recharge Headroom (max kW, annual kWh)
-    Returns (peak_kw, single_gross_kwh, cluster_gross_kwh, max_rech_kw, total_rech_kwh, driver_label, usable_chem_kwh, cluster_duration_hrs).
+    Returns (peak_kw, single_gross_kwh, cluster_gross_kwh, max_rech_kw, total_rech_kwh, driver_label, usable_chem_kwh, cluster_duration_hrs, req_rech_kwh).
     """
     p = np.maximum(0.0, np.nan_to_num(np.asarray(net_load_kw, dtype=float), nan=0.0))
     n = len(p)
@@ -346,7 +343,7 @@ def _evaluate_bess_criteria_for_profile(
     dod = max(0.05, float(usable_dod_frac))
 
     peak_kw, single_net_kwh = compute_overload_reference(p, lim, dt)
-    single_gross_kwh = (single_net_kwh / (eta_dis * dod)) * 1.05 if single_net_kwh > 0.0 else 0.0
+    single_gross_kwh = (single_net_kwh / (eta_dis * dod)) if single_net_kwh > 0.0 else 0.0
 
     extra_chg = (
         np.maximum(0.0, np.asarray(extra_recharge_kw, dtype=float))
@@ -361,7 +358,7 @@ def _evaluate_bess_criteria_for_profile(
     total_rech_kwh = float(np.sum(avail_rech_kw_arr) * eta_chg * dt)
     total_req_chem_kwh = float(np.sum(np.maximum(0.0, p - lim) / eta_dis) * dt)
 
-    chg_cap_kw = float(peak_kw) if peak_kw > 0.0 else lim
+    chg_cap_kw = max(float(peak_kw), float(max_rech_kw), float(lim))
     if peak_kw > 0.0:
         max_cum_def, worst_cluster_steps = _cluster_deficit_kernel(
             p, avail_rech_kw_arr, lim, eta_dis, eta_chg, chg_cap_kw, dt, gap_mask
@@ -369,7 +366,7 @@ def _evaluate_bess_criteria_for_profile(
     else:
         max_cum_def, worst_cluster_steps = 0.0, 0
 
-    cluster_gross_kwh = (max_cum_def / dod) * 1.05 if max_cum_def > 0.0 else 0.0
+    cluster_gross_kwh = (max_cum_def / dod) if max_cum_def > 0.0 else 0.0
     cluster_gross_kwh = max(cluster_gross_kwh, single_gross_kwh)
     usable_chem_kwh = round(cluster_gross_kwh * dod, 1)
     cluster_duration_hrs = round(worst_cluster_steps * dt, 1)
@@ -388,10 +385,11 @@ def _evaluate_bess_criteria_for_profile(
         round(single_gross_kwh, 1),
         round(cluster_gross_kwh, 1),
         round(max_rech_kw, 1),
-        round(total_rech_kwh, 0),
+        round(total_rech_kwh, 1),
         driver,
         usable_chem_kwh,
         cluster_duration_hrs,
+        round(total_req_chem_kwh, 1),
     )
 
 
@@ -511,14 +509,9 @@ def compute_dual_battery_sizing(
 
     # 1. Mode A: Standalone (Battery only, full DoD window, grid headroom recharge allowed)
     (
-        sa_peak_kw,
-        sa_single_kwh,
-        sa_cluster_kwh,
-        sa_rech_kw,
-        sa_rech_kwh,
-        sa_driver,
-        sa_usable_kwh,
-        sa_cluster_duration_hrs,
+        sa_peak_kw, sa_single_kwh, sa_cluster_kwh,
+        sa_rech_kw, sa_rech_kwh, sa_driver,
+        sa_usable_kwh, sa_cluster_duration_hrs, sa_req_rech_kwh,
     ) = _evaluate_bess_criteria_for_profile(
         net_load_kw=p_load,
         grid_limit_kw=grid_limit,
@@ -532,7 +525,7 @@ def compute_dual_battery_sizing(
         is_gap=is_gap,
     )
     sa_100_kw = round(math.ceil(sa_peak_kw * 10.0) / 10.0, 1) if sa_peak_kw > 0.05 else 0.0
-    sa_100_kwh = float(math.ceil(sa_cluster_kwh))
+    sa_100_kwh = round(math.ceil(sa_cluster_kwh * 10.0 - 1e-9) / 10.0, 1) if sa_cluster_kwh > 0.0 else 0.0
 
     # 2. Mode B: Coupled (With active Solar, active Generator, and Rules 1-3)
     if system_cfg.enable_solar and n_steps > 0:
@@ -621,14 +614,9 @@ def compute_dual_battery_sizing(
     extra_rech_coupled = p_surplus + gen_Excess_chg
 
     (
-        cp_peak_kw,
-        cp_single_kwh,
-        cp_cluster_kwh,
-        cp_rech_kw,
-        cp_rech_kwh,
-        cp_driver,
-        cp_usable_kwh,
-        cp_cluster_duration_hrs,
+        cp_peak_kw, cp_single_kwh, cp_cluster_kwh,
+        cp_rech_kw, cp_rech_kwh, cp_driver,
+        cp_usable_kwh, cp_cluster_duration_hrs, cp_req_rech_kwh,
     ) = _evaluate_bess_criteria_for_profile(
         net_load_kw=p_for_bess,
         grid_limit_kw=grid_limit,
@@ -642,7 +630,7 @@ def compute_dual_battery_sizing(
         is_gap=is_gap,
     )
     cp_100_kw = round(math.ceil(cp_peak_kw * 10.0) / 10.0, 1) if cp_peak_kw > 0.05 else 0.0
-    cp_100_kwh = float(math.ceil(cp_cluster_kwh))
+    cp_100_kwh = round(math.ceil(cp_cluster_kwh * 10.0 - 1e-9) / 10.0, 1) if cp_cluster_kwh > 0.0 else 0.0
 
     if cp_100_kw > 0.05 and n_steps > 0:
         gap_b = (
@@ -668,7 +656,7 @@ def compute_dual_battery_sizing(
             gap_mask=gap_b,
         )
         if feasible and cal_kwh > 0.0:
-            cp_100_kwh = float(math.ceil(cal_kwh))
+            cp_100_kwh = round(math.ceil(cal_kwh * 10.0 - 1e-9) / 10.0, 1)
             cp_cluster_kwh = cp_100_kwh
             cp_single_kwh = round(min(cp_single_kwh, cp_100_kwh), 1)
             cp_usable_kwh = round(cp_100_kwh * full_dod, 1)
@@ -731,6 +719,8 @@ def compute_dual_battery_sizing(
         controlling_driver_standalone=sa_driver,
         controlling_driver_coupled=cp_driver,
         bottleneck_table_df=bottleneck_df,
+        standalone_required_recharge_kwh=sa_req_rech_kwh,
+        coupled_required_recharge_kwh=cp_req_rech_kwh,
     )
 
 
@@ -930,7 +920,7 @@ def derive_quick_sizing(
     # 5. 100% Sizing Anchors
     if rem_peak_overload > 0.05:
         bess_kw_100 = round(math.ceil(rem_peak_overload * 10.0) / 10.0, 1)
-        bess_kwh_100 = round((max_cum_deficit / usable_dod) * 1.05, 1) if max_cum_deficit > 0 else 0.0
+        bess_kwh_100 = round(max_cum_deficit / usable_dod, 1) if max_cum_deficit > 0 else 0.0
         gen_kw_100 = round(math.ceil(rem_peak_overload * 10.0) / 10.0, 1)
     else:
         bess_kw_100 = 0.0

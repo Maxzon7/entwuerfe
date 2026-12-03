@@ -18,6 +18,7 @@ from .state_and_helpers import (
     BatteryCoverageCurveResult,
     compute_dual_battery_sizing,
     compute_battery_coverage_curve,
+    evaluate_bess_recharge_power_check,
     create_battery_coverage_figure,
     get_or_build_figure,
     refresh_bottleneck_table_configured_status,
@@ -153,7 +154,7 @@ def _render_battery_reference_fragment(
 
     # Clear Summary Table (Matching Solar At-a-Glance Standard)
     min_soc_disp = float(cur_sys_ref.min_soc_pct) if cur_sys_ref is not None else 10.0
-    max_soc_disp = float(cur_sys_ref.max_soc_pct) if cur_sys_ref is not None else 90.0
+    max_soc_disp = float(cur_sys_ref.max_soc_pct) if cur_sys_ref is not None else 95.0
     bess_rows_html = "".join(
         f'<tr style="border-bottom:1px solid #1e293b;">'
         f'<td style="padding:8px 12px; color:#cbd5e1; font-weight:600;">{item}</td>'
@@ -683,11 +684,11 @@ def render_subtab3_battery(load_series: LoadSeries2025) -> None:
         req_kwh = dual_bess.coupled_100_kwh
         rech_kw_avail = dual_bess.coupled_recharge_headroom_kw
         rech_kwh_avail = dual_bess.coupled_recharge_headroom_kwh
+        req_rech_kwh = float(getattr(dual_bess, "coupled_required_recharge_kwh", 0.0))
 
         pass_power = cfg_kw >= (req_kw - 0.1)
         pass_capacity = cfg_kwh >= (req_kwh - 0.5)
         pass_recharge = dual_bess.controlling_driver_coupled != "Available Recharge Headroom"
-        pass_all = pass_power and pass_capacity and pass_recharge and is_active
 
         # Live utilization insights when prior simulation matches current physical sizing
         sim_cached = st.session_state.get("comb_sandbox_result")
@@ -706,6 +707,40 @@ def render_subtab3_battery(load_series: LoadSeries2025) -> None:
             if valid_soc.size > 0:
                 live_min_soc_pct = float(np.min(valid_soc))
             live_cycles = float(sim_cached.kpis.battery_equivalent_cycles)
+
+        if is_active and req_kw > 0.05:
+            if (
+                cur_sys.enable_solar
+                and sim_cached is not None
+                and len(getattr(sim_cached, "load_kw", [])) == len(load_series.power_kw)
+            ):
+                p_for_rech = np.maximum(0.0, np.asarray(load_series.power_kw, dtype=float) - np.asarray(sim_cached.solar_direct_kw, dtype=float))
+                extra_rech = np.asarray(sim_cached.solar_surplus_kw, dtype=float)
+            else:
+                p_for_rech = np.asarray(load_series.power_kw, dtype=float)
+                extra_rech = None
+            allow_grid_rech_b3 = (
+                cur_rules.rule3_charging_sources in ("solar_and_grid", "all_sources")
+                or not cur_sys.enable_solar
+            )
+            pass_rech_inv, req_rech_p = evaluate_bess_recharge_power_check(
+                net_load_kw=p_for_rech,
+                grid_limit_kw=float(cur_sys.grid_limit_kw) if cur_sys.enable_grid else 0.0,
+                configured_kwh=cfg_kwh,
+                configured_charge_kw=cfg_kw,
+                required_ideal_gross_kwh=req_kwh,
+                min_soc_pct=float(cur_sys.min_soc_pct),
+                max_soc_pct=float(cur_sys.max_soc_pct),
+                round_trip_efficiency_pct=float(cur_sys.round_trip_efficiency_pct),
+                extra_recharge_kw=extra_rech,
+                allow_grid_recharge=allow_grid_rech_b3,
+                is_gap=getattr(load_series, "is_gap", None),
+            )
+        else:
+            pass_rech_inv = True
+            req_rech_p = 0.0
+
+        pass_all = pass_power and pass_capacity and pass_rech_inv and pass_recharge and is_active
 
         hdr_c1, hdr_c2 = st.columns([2.4, 1.4])
         with hdr_c1:
@@ -753,8 +788,13 @@ def render_subtab3_battery(load_series: LoadSeries2025) -> None:
                 )
             if not pass_capacity:
                 diag_reasons.append(
-                    f"**Energy Capacity Bottleneck (`kWh`):** Configured **{cfg_kwh:,.0f} kWh** is below required "
-                    f"**{req_kwh:,.0f} kWh**. Storage depletes down to SoC Min ({cur_sys.min_soc_pct:.0f}%) during sustained peak clusters."
+                    f"**Energy Capacity Bottleneck (`kWh`):** Configured **{cfg_kwh:,.1f} kWh** is below required "
+                    f"**{req_kwh:,.1f} kWh**. Storage depletes down to SoC Min ({cur_sys.min_soc_pct:.0f}%) during sustained peak clusters."
+                )
+            if not pass_rech_inv:
+                diag_reasons.append(
+                    f"**Recharge Power Bottleneck (`kW`):** Configured **{cfg_kw:,.1f} kW** charge power is below required "
+                    f"**{req_rech_p:,.1f} kW** needed to refill the battery between consecutive peak clusters."
                 )
             if not pass_recharge:
                 diag_reasons.append(
@@ -802,9 +842,7 @@ def render_subtab3_battery(load_series: LoadSeries2025) -> None:
                 help="Minimum nameplate storage capacity required across consecutive peak days without sufficient recharge time.",
             )
         with chk_col3:
-            pass_rech_inv = cfg_kw >= min(req_kw, rech_kw_avail)
-            icon_r = ":material/check_circle:" if pass_rech_inv else ":material/warning:"
-            req_rech_p = min(req_kw, rech_kw_avail)
+            icon_r = ":material/check_circle:" if pass_rech_inv else ":material/error:"
             delta_rech = cfg_kw - req_rech_p
             delta_rech_str = f"+{delta_rech:,.1f} kW" if delta_rech >= 0 else f"{delta_rech:,.1f} kW"
             st.markdown(f"**{icon_r} Recharge Inverter Power**")
@@ -817,11 +855,13 @@ def render_subtab3_battery(load_series: LoadSeries2025) -> None:
             )
         with chk_col4:
             icon_h = ":material/check_circle:" if pass_recharge else ":material/error:"
+            margin_rech = rech_kwh_avail - req_rech_kwh
+            margin_rech_str = f"+{margin_rech:,.1f} kWh/yr" if margin_rech >= 0 else f"-{abs(margin_rech):,.1f} kWh/yr"
             st.markdown(f"**{icon_h} Grid Recharge Headroom**")
             st.metric(
                 label="Configured vs. Required",
-                value=f"{rech_kwh_avail:,.0f} kWh/yr",
-                delta="Req: Available (Pass)" if pass_recharge else "Req: Insufficient (Deficit)",
+                value=f"{rech_kwh_avail:,.1f} kWh/yr",
+                delta=f"Req: {req_rech_kwh:,.1f} kWh/yr ({margin_rech_str})",
                 delta_color="normal" if pass_recharge else "inverse",
                 help="Total cumulative annual energy available below the grid limit for battery recharging.",
             )

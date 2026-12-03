@@ -64,7 +64,7 @@ except ImportError:
     from current_model.ui_sandbox.Currentsituation_sandbox.consumption.view import render_tab1_consumption
 
 from .. import combined_sandbox_engine as _engine_mod
-if getattr(_engine_mod, "ENGINE_VERSION", None) != "13.7":
+if getattr(_engine_mod, "ENGINE_VERSION", None) != "13.8":
     for _m in list(sys.modules.keys()):
         if "Combined_sandbox.engine" in _m or "Combined_sandbox.combined_sandbox_engine" in _m:
             del sys.modules[_m]
@@ -99,6 +99,7 @@ from ..combined_sandbox_engine import (
     BatteryCoveragePoint,
     BatteryCoverageCurveResult,
     compute_battery_coverage_curve,
+    evaluate_bess_recharge_power_check,
     refresh_bottleneck_table_configured_status,
     compute_dual_generator_sizing,
     compute_coordinated_mix_sizing,

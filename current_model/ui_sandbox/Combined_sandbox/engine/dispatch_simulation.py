@@ -572,9 +572,9 @@ def _calibrate_coupled_bess_capacity_kwh(
         )
         return float(np.max(out["unmet_overload_kw"])) <= 0.05
 
-    lo = 1.0
+    lo = 0.1
     if _is_zero_overload(lo):
-        return 1.0, True
+        return 0.1, True
 
     max_cap_bound = max(500_000.0, float(hi_hint_kwh) * 16.0)
     hi = max(10.0, float(hi_hint_kwh))
@@ -585,8 +585,8 @@ def _calibrate_coupled_bess_capacity_kwh(
         hi *= 2.0
 
     best_kwh = hi
-    for _ in range(16):
-        if (hi - lo) < 1.0:
+    for _ in range(24):
+        if (hi - lo) < 0.05:
             break
         mid = 0.5 * (lo + hi)
         if _is_zero_overload(mid):
@@ -595,7 +595,7 @@ def _calibrate_coupled_bess_capacity_kwh(
         else:
             lo = mid
 
-    return float(math.ceil(best_kwh)), True
+    return round(math.ceil(best_kwh * 10.0 - 1e-9) / 10.0, 1), True
 def simulate_combined_system_dispatch(
     load_kw: np.ndarray,
     timestamps: pd.DatetimeIndex,
@@ -750,7 +750,10 @@ def simulate_combined_system_dispatch(
     bess_losses_kwh = max(
         0.0, (bess_chg_solar_kwh + bess_chg_grid_kwh + bess_chg_gen_kwh) - bess_dis_total_kwh
     )
-    bess_cycles = (bess_dis_total_kwh / bess_cap_kwh) if bess_cap_kwh > 0.0 else 0.0
+    min_soc_e = float(np.clip(system_cfg.min_soc_pct, 0.0, 50.0))
+    max_soc_e = float(np.clip(system_cfg.max_soc_pct, min_soc_e + 5.0, 100.0))
+    bess_usable_kwh = bess_cap_kwh * ((max_soc_e - min_soc_e) / 100.0)
+    bess_cycles = (bess_dis_total_kwh / bess_usable_kwh) if bess_usable_kwh > 0.0 else 0.0
 
     gen_total_gen_kwh = float(np.sum(gen_output_kw) * dt)
     gen_to_load_kwh = float(np.sum(gen_to_load_kw) * dt)

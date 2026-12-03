@@ -18,7 +18,7 @@ except ImportError:
         return func
 
 
-ENGINE_VERSION = "13.7"
+ENGINE_VERSION = "13.8"
 
 MONTH_NAMES_SHORT = [
     "Jan", "Feb", "Mar", "Apr", "May", "Jun",
@@ -165,8 +165,8 @@ class CombinedSystemConfig:
     battery_capacity_kwh: float = 300.0
     battery_power_kw: float = 150.0
     min_soc_pct: float = 10.0
-    max_soc_pct: float = 90.0
-    round_trip_efficiency_pct: float = 88.0
+    max_soc_pct: float = 95.0
+    round_trip_efficiency_pct: float = 90.0
 
     # Sub-Tab 4: Generator
     enable_generator: bool = True
@@ -666,6 +666,8 @@ class DualBatterySizingResult:
     controlling_driver_standalone: str
     controlling_driver_coupled: str
     bottleneck_table_df: pd.DataFrame = field(default_factory=pd.DataFrame)
+    standalone_required_recharge_kwh: float = 0.0
+    coupled_required_recharge_kwh: float = 0.0
 
 
 @dataclass
