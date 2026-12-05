@@ -14,6 +14,7 @@ from .state_and_helpers import (
     fmt_curr,
     render_kpi_card,
     create_combined_dispatch_soc_figure,
+    get_or_build_figure,
     build_combined_verification_excel_bytes,
 )
 
@@ -194,13 +195,29 @@ def _render_master_dispatch_chart_fragment(sim_res) -> None:
                     st.session_state.pop("comb_master_focus_event", None)
                     st.rerun(scope="fragment")
 
-        fig_master = create_combined_dispatch_soc_figure(
-            sim_res=sim_res,
-            initial_range=focus_ev.get("initial_range") if isinstance(focus_ev, dict) else None,
-            color_overrides=color_overrides,
-            merge_phase_gap_steps=2 if merge_pauses else 0,
-            merge_excess_gap_steps=2 if merge_pauses else 0,
-            focus_event=focus_ev if isinstance(focus_ev, dict) else None,
+        focus_sig = (
+            (
+                str(focus_ev.get("phase_id", "")),
+                str(focus_ev.get("start", "")),
+                str(focus_ev.get("end", "")),
+                tuple(focus_ev.get("initial_range") or ()),
+            )
+            if isinstance(focus_ev, dict)
+            else None
+        )
+        fig_cache = st.session_state.setdefault("comb_figure_cache", {})
+        fig_master = get_or_build_figure(
+            fig_cache,
+            "master_dispatch_soc",
+            (cur_fp, tuple(sorted(color_overrides.items())), bool(merge_pauses), focus_sig),
+            lambda: create_combined_dispatch_soc_figure(
+                sim_res=sim_res,
+                initial_range=focus_ev.get("initial_range") if isinstance(focus_ev, dict) else None,
+                color_overrides=color_overrides,
+                merge_phase_gap_steps=2 if merge_pauses else 0,
+                merge_excess_gap_steps=2 if merge_pauses else 0,
+                focus_event=focus_ev if isinstance(focus_ev, dict) else None,
+            ),
         )
         st.plotly_chart(
             fig_master,
@@ -243,7 +260,8 @@ def _render_master_dispatch_chart_fragment(sim_res) -> None:
                     for ck, cv in DEFAULT_POWERFLOW_COLORS.items():
                         st.session_state[f"comb_clr_{ck}"] = cv
                     st.rerun(scope="fragment")
-            if updated_colors != st.session_state.get("comb_powerflow_colors"):
+            prev_colors = st.session_state.setdefault("comb_powerflow_colors", dict(color_overrides))
+            if updated_colors != prev_colors:
                 st.session_state["comb_powerflow_colors"] = updated_colors
                 st.rerun(scope="fragment")
 

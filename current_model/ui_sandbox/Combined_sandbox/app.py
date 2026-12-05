@@ -41,6 +41,7 @@ try:
         simulate_combined_system_dispatch,
         _init_session_defaults,
         _get_active_load_series,
+        _extract_active_simulation_arrays,
         _load_fingerprint,
         _physical_sys_tuple,
         _rules_tuple,
@@ -65,6 +66,7 @@ except ModuleNotFoundError as _exc:
         simulate_combined_system_dispatch,
         _init_session_defaults,
         _get_active_load_series,
+        _extract_active_simulation_arrays,
         _load_fingerprint,
         _physical_sys_tuple,
         _rules_tuple,
@@ -139,12 +141,13 @@ def main() -> None:
         st.session_state.get("comb_dispatch_fp") != dispatch_fp
         or "comb_sandbox_result" not in st.session_state
     ):
+        sim_ts, sim_load, sim_gap, _, _ = _extract_active_simulation_arrays(load_series)
         sim_res = simulate_combined_system_dispatch(
-            load_kw=load_series.power_kw,
-            timestamps=load_series.timestamps,
+            load_kw=sim_load,
+            timestamps=sim_ts,
             system_cfg=cur_sys,
             rules_cfg=cur_rules,
-            is_gap=getattr(load_series, "is_gap", None),
+            is_gap=sim_gap,
         )
         if "comb_latest_bottleneck_df" in st.session_state:
             sim_res.bess_bottleneck_df = st.session_state["comb_latest_bottleneck_df"]

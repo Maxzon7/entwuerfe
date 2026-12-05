@@ -12,6 +12,7 @@ from .formatting import (
 )
 from .models_and_presets import (
     ENGINE_VERSION,
+    FULL_YEAR_MIN_DAYS,
     MONTH_NAMES_SHORT,
     SOLAR_SITE_PRESETS,
     FUEL_SPECS,
@@ -37,6 +38,7 @@ from .models_and_presets import (
 )
 from .solar_and_sizing import (
     get_unit_solar_generation_profile,
+    slice_unit_solar_to_timestamps,
     derive_solar_sizing_and_formula,
     determine_smart_modular_units,
     _longest_true_run_steps,
@@ -54,6 +56,7 @@ from .bess_coverage_tradeoff import (
     BatteryCoveragePoint,
     BatteryCoverageCurveResult,
     compute_battery_coverage_curve,
+    evaluate_bess_recharge_power_check,
 )
 from .dispatch_simulation import (
     _fast_combined_dispatch_kernel,
@@ -83,6 +86,7 @@ from .grid_excess_phase_events import (
     GridExcessPhaseEventsResult,
     extract_grid_excess_phase_events,
     summarize_grid_excess_window_energy,
+    compute_preliminary_single_phase_sizing,
 )
 from .phase_overview_engine import (
     PHASE_SUMMARY_COLUMNS,
@@ -129,4 +133,23 @@ from .scenario_tables_and_profiles import (
     compute_incremental_bwl_evaluation,
     build_segmented_comparison_tables,
     snapshot_to_sim_view,
+)
+from .scenario_bundle_io import (
+    SCENARIO_BUNDLE_FORMAT,
+    SCENARIO_BUNDLE_VERSION,
+    SCENARIO_FILE_EXT,
+    DEFAULT_SAVED_SCENARIOS_DIR,
+    build_bundle_rules_tuple,
+    build_bundle_physical_sys_tuple,
+    build_bundle_bess_sizing_fp,
+    build_bundle_bess_cov_fp,
+    build_bundle_gen_sizing_fp,
+    inject_unit_solar_cache_entry,
+    build_scenario_bundle_bytes,
+    load_scenario_bundle_bytes,
+    sanitize_scenario_filename,
+    list_library_scenarios,
+    save_bundle_to_library,
+    load_bundle_from_library,
+    delete_bundle_from_library,
 )

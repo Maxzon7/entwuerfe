@@ -28,6 +28,13 @@ _bootstrap.bootstrap_standalone_root()
 if _UI_SANDBOX_DIR not in sys.path:
     sys.path.insert(0, _UI_SANDBOX_DIR)
 
+_stale_views = sys.modules.get("ui_sandbox.Combined_sandbox.views") or sys.modules.get(
+    "current_model.ui_sandbox.Combined_sandbox.views"
+)
+if _stale_views is not None and not hasattr(_stale_views, "render_scenario_persistence_header"):
+    for _mod_name in [m for m in list(sys.modules.keys()) if "Combined_sandbox" in m]:
+        del sys.modules[_mod_name]
+
 try:
     from ui_sandbox.Combined_sandbox.views import (
         apply_custom_styles,
@@ -36,6 +43,7 @@ try:
         simulate_combined_system_dispatch,
         _init_session_defaults,
         _get_active_load_series,
+        _extract_active_simulation_arrays,
         _load_fingerprint,
         _physical_sys_tuple,
         _rules_tuple,
@@ -48,6 +56,7 @@ try:
         render_subtab6_financials,
         render_subtab7_scenario_comparison,
         render_level3_permanent_master_output,
+        render_scenario_persistence_header,
     )
 except ModuleNotFoundError as _exc:
     if not (_exc.name or "").startswith("ui_sandbox"):
@@ -59,6 +68,7 @@ except ModuleNotFoundError as _exc:
         simulate_combined_system_dispatch,
         _init_session_defaults,
         _get_active_load_series,
+        _extract_active_simulation_arrays,
         _load_fingerprint,
         _physical_sys_tuple,
         _rules_tuple,
@@ -71,6 +81,7 @@ except ModuleNotFoundError as _exc:
         render_subtab6_financials,
         render_subtab7_scenario_comparison,
         render_level3_permanent_master_output,
+        render_scenario_persistence_header,
     )
 
 
@@ -83,10 +94,8 @@ def main() -> None:
     apply_custom_styles()
     _init_session_defaults()
 
-    st.markdown("### :material/hub: Combined System")
-    st.caption("Grid + Solar + Battery + Generator")
-
     load_series, load_label = _get_active_load_series()
+    render_scenario_persistence_header(load_series, load_label)
 
     # LEVEL 1: System Overview Bar (Top)
     render_level1_overview_bar(load_series, load_label)
@@ -134,12 +143,13 @@ def main() -> None:
         st.session_state.get("comb_dispatch_fp") != dispatch_fp
         or "comb_sandbox_result" not in st.session_state
     ):
+        sim_ts, sim_load, sim_gap, _, _ = _extract_active_simulation_arrays(load_series)
         sim_res = simulate_combined_system_dispatch(
-            load_kw=load_series.power_kw,
-            timestamps=load_series.timestamps,
+            load_kw=sim_load,
+            timestamps=sim_ts,
             system_cfg=cur_sys,
             rules_cfg=cur_rules,
-            is_gap=getattr(load_series, "is_gap", None),
+            is_gap=sim_gap,
         )
         if "comb_latest_bottleneck_df" in st.session_state:
             sim_res.bess_bottleneck_df = st.session_state["comb_latest_bottleneck_df"]

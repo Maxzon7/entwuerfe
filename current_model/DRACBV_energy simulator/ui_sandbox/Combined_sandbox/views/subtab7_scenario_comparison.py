@@ -40,6 +40,8 @@ from .state_and_helpers import (
     create_financial_waterfall_bridge_figure,
     create_ab_15y_tco_comparison_figure,
     create_ab_load_profile_overlay_figure,
+    get_or_build_figure,
+    build_snapshot_chart_sig,
     sync_side_by_side_yaxis,
 )
 from .subtab6_isolated_pillars import _render_sub_ledger_html
@@ -296,12 +298,20 @@ def _render_supply_mix_tab(
 ) -> None:
     """Renders Sub-Tab 5 Supply Mix Donut + mini table and System Usage bars side by side."""
     st.caption("Direct comparison using the Sub-Tab 5 Supply Mix Donut and System Usage bars.")
+    fig_cache = st.session_state.setdefault("comb_figure_cache", {})
     mix_cols = st.columns(len(active_items))
     for col, (s_id, snap) in zip(mix_cols, active_items):
         with col:
             st.markdown(f"**Scenario {s_id}: {snap.name}**")
+            snap_sig = build_snapshot_chart_sig(snap)
+            fig_pie = get_or_build_figure(
+                fig_cache,
+                f"ab_pie_{s_id}",
+                (snap_sig, 320),
+                lambda s=snap: create_supply_mix_pie_figure(s.utilization_diagnostics, height=320),
+            )
             st.plotly_chart(
-                create_supply_mix_pie_figure(snap.utilization_diagnostics, height=320),
+                fig_pie,
                 use_container_width=True,
                 config=chart_cfg,
                 key=f"comb_ab_sub5_pie_{s_id}",
@@ -319,7 +329,12 @@ def _render_supply_mix_tab(
     st.markdown("###### How Much of Your System You Actually Use")
     _render_side_by_side_charts(
         active_items,
-        lambda s: create_component_utilization_bars_figure(s.utilization_diagnostics, height=310),
+        lambda s: get_or_build_figure(
+            fig_cache,
+            f"ab_util_{s.slot_id}",
+            (build_snapshot_chart_sig(s), 310),
+            lambda sn=s: create_component_utilization_bars_figure(sn.utilization_diagnostics, height=310),
+        ),
         chart_key_prefix="comb_ab_sub5_util",
     )
 
@@ -337,8 +352,15 @@ def _render_financial_tabs(
         ":material/stacked_bar_chart: Annual Cost Bridge",
     ])
     with ft_tco:
+        fig_cache = st.session_state.setdefault("comb_figure_cache", {})
+        fig_ab_tco = get_or_build_figure(
+            fig_cache,
+            "ab_tco_15y",
+            (build_snapshot_chart_sig(snap_a), build_snapshot_chart_sig(snap_b), 390),
+            lambda: create_ab_15y_tco_comparison_figure(snap_a, snap_b, height=390),
+        )
         st.plotly_chart(
-            create_ab_15y_tco_comparison_figure(snap_a, snap_b, height=390),
+            fig_ab_tco,
             use_container_width=True,
             config=chart_cfg,
             key="comb_ab_fin_tco_shared",

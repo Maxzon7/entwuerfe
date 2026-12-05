@@ -11,14 +11,15 @@ Prepares, cleans, and standardizes 15-minute interval demand data for the year 2
 ========================================================================================
 """
 
+import datetime
 from typing import Tuple, List, Dict, Any, Optional
 import numpy as np
 import pandas as pd
 
 try:
-    from .config_and_models import LoadSeries2025, MonthlyConsumptionRecord
+    from .config_and_models import FULL_YEAR_MIN_DAYS, LoadSeries2025, MonthlyConsumptionRecord
 except (ImportError, ValueError):
-    from config_and_models import LoadSeries2025, MonthlyConsumptionRecord
+    from config_and_models import FULL_YEAR_MIN_DAYS, LoadSeries2025, MonthlyConsumptionRecord
 
 try:
     from current_model.core.load_processor import process_load_profile_data
@@ -85,17 +86,14 @@ def classify_edemsa_tou_windows(timestamps: pd.DatetimeIndex) -> np.ndarray:
 def normalize_load_profile_2025(
     raw_df: pd.DataFrame,
     power_col: Optional[str] = None,
-    time_col: Optional[str] = None
+    time_col: Optional[str] = None,
+    override_start_date: Optional[datetime.date] = None,
+    override_end_date: Optional[datetime.date] = None,
 ) -> Tuple[LoadSeries2025, Dict[str, Any]]:
     """
-    Transforms any arbitrary raw DataFrame into an exact 35,040-interval LoadSeries2025.
-    
-    Processing steps:
-      1. Resolves power column and converts units to active kW.
-      2. Resolves or generates unified timestamps.
-      3. Reindexes onto canonical 2025 DatetimeIndex (35,040 steps) with forward-fill / linear interp.
-      4. Classifies month indices and Liander HT/NT TOU flags.
-      5. Returns normalized LoadSeries2025 and a detailed diagnostic metadata dictionary.
+    Transforms any arbitrary raw DataFrame into a 35,040-interval LoadSeries2025
+    while preserving exact period coverage metadata (`active_start_ts`, `active_end_ts`,
+    `recorded_days`, `active_months`, `is_full_year`) for sub-year profiles.
     """
     ref_index = create_reference_2025_timestamps()
     total_expected_steps = len(ref_index)  # 35,040
@@ -126,6 +124,12 @@ def normalize_load_profile_2025(
         ts_series = pd.to_datetime(df["timestamp"], errors="coerce")
 
     is_gap_mask = np.zeros(total_expected_steps, dtype=bool)
+    active_start_ts: Optional[pd.Timestamp] = ref_index[0]
+    active_end_ts: Optional[pd.Timestamp] = ref_index[-1]
+    recorded_days: float = 365.0
+    active_months: List[int] = list(range(1, 13))
+    is_full_year: bool = True
+    source_duration_days: float = 365.0
 
     # If length already matches 35,040 exactly and no timestamps provided, map directly
     if len(p_series) == total_expected_steps and (ts_series is None or ts_series.isna().all()):
@@ -138,10 +142,26 @@ def normalize_load_profile_2025(
         }).dropna(subset=["timestamp"]).drop_duplicates(subset=["timestamp"]).sort_values("timestamp")
         
         temp_df = temp_df.set_index("timestamp")
+        if temp_df.index.tz is not None:
+            temp_df.index = temp_df.index.tz_localize(None)
+
+        if len(temp_df) > 1:
+            source_duration_days = max(
+                0.25 / 24.0,
+                (temp_df.index.max() - temp_df.index.min()).total_seconds() / 86400.0 + (0.25 / 24.0),
+            )
+        elif len(temp_df) == 1:
+            source_duration_days = 0.25 / 24.0
         
-        # If year is not 2025, shift calendar year to 2025
+        # Map onto 2025 reference calendar without splitting cross-year sub-year spans
         first_year = temp_df.index[0].year if len(temp_df) > 0 else 2025
-        if first_year != 2025:
+        last_year = temp_df.index[-1].year if len(temp_df) > 0 else 2025
+        if len(temp_df) > 0 and source_duration_days < 365.0 and first_year != last_year:
+            shift_delta = temp_df.index[0].normalize() - pd.Timestamp("2025-01-01 00:00:00")
+            temp_df.index = temp_df.index - shift_delta
+            temp_df = temp_df[(temp_df.index >= ref_index[0]) & (temp_df.index <= ref_index[-1])]
+            temp_df = temp_df[~temp_df.index.duplicated(keep="last")].sort_index()
+        elif first_year != 2025:
             # Shift timestamps by year delta
             try:
                 temp_df.index = temp_df.index.map(lambda dt: dt.replace(year=2025))
@@ -150,10 +170,7 @@ def normalize_load_profile_2025(
                 temp_df.index = temp_df.index.map(
                     lambda dt: dt.replace(year=2025, day=28) if (dt.month == 2 and dt.day == 29) else dt.replace(year=2025)
                 )
-        
-        # Strip timezone if present to align cleanly with naive reference index
-        if temp_df.index.tz is not None:
-            temp_df.index = temp_df.index.tz_localize(None)
+            temp_df = temp_df[~temp_df.index.duplicated(keep="last")].sort_index()
 
         # Detect measurement gaps in recorded timeseries (gaps > 1.0 hour)
         if len(temp_df) > 1:
@@ -164,9 +181,21 @@ def normalize_load_profile_2025(
                 g_end = temp_df.index[loc]
                 is_gap_mask |= (ref_index > g_start) & (ref_index < g_end)
 
-        # Flag intervals outside the active recorded date range
+        # Flag intervals outside the active recorded date range and measure real non-gap coverage
         if len(temp_df) > 0:
-            is_gap_mask |= (ref_index < temp_df.index.min()) | (ref_index > temp_df.index.max())
+            active_start_ts = pd.Timestamp(temp_df.index.min())
+            active_end_ts = pd.Timestamp(temp_df.index.max())
+            is_gap_mask |= (ref_index < active_start_ts) | (ref_index > active_end_ts)
+            actual_recorded_days = float(np.sum(~is_gap_mask)) * 0.25 / 24.0
+            is_full_year = bool(actual_recorded_days >= FULL_YEAR_MIN_DAYS)
+            if is_full_year:
+                recorded_days = 365.0
+                active_start_ts = ref_index[0]
+                active_end_ts = ref_index[-1]
+                active_months = list(range(1, 13))
+            else:
+                recorded_days = min(365.0, max(0.25 / 24.0, actual_recorded_days))
+                active_months = sorted({int(m) for m in temp_df.index.month.unique()})
 
         # Reindex onto reference index
         reindexed = temp_df["power_kw"].reindex(ref_index)
@@ -180,18 +209,47 @@ def normalize_load_profile_2025(
         aligned_power = np.nan_to_num(aligned_power, nan=0.0)
         aligned_power = np.clip(aligned_power, 0.0, None)
     else:
-        # Interpolate or tile array to exact 35,040 steps
         n_raw = len(p_series)
+        raw_vals = np.clip(np.nan_to_num(p_series.to_numpy(dtype=float), nan=0.0), 0.0, None)
         if n_raw == 0:
             aligned_power = np.zeros(total_expected_steps, dtype=float)
-        elif n_raw == 96:
+        elif n_raw == 96 and override_start_date is None and override_end_date is None:
             # Single 24-hour daily curve: replicate across 365 days
-            aligned_power = np.tile(p_series.to_numpy(dtype=float), 365)
+            aligned_power = np.tile(raw_vals, 365)
         else:
-            x_old = np.linspace(0, 1, n_raw)
-            x_new = np.linspace(0, 1, total_expected_steps)
-            aligned_power = np.interp(x_new, x_old, p_series.to_numpy(dtype=float))
-            aligned_power = np.clip(aligned_power, 0.0, None)
+            # Map timestamp-less sub-year series cleanly onto actual period (default starting 2025-01-01)
+            start_idx = 0
+            if override_start_date is not None:
+                safe_day = min(override_start_date.day, MONTH_DAYS_2025.get(override_start_date.month, 28))
+                s_ts = pd.Timestamp(year=2025, month=override_start_date.month, day=safe_day)
+                start_idx = max(0, min(total_expected_steps - 1, int(ref_index.searchsorted(s_ts, side="left"))))
+
+            if override_end_date is not None:
+                safe_eday = min(override_end_date.day, MONTH_DAYS_2025.get(override_end_date.month, 28))
+                e_ts = pd.Timestamp(year=2025, month=override_end_date.month, day=safe_eday, hour=23, minute=45)
+                end_idx_cand = min(total_expected_steps, int(ref_index.searchsorted(e_ts, side="right")))
+                span_steps = max(1, end_idx_cand - start_idx) if end_idx_cand > start_idx else n_raw
+            else:
+                span_steps = n_raw
+
+            end_idx = min(total_expected_steps, start_idx + span_steps)
+            actual_span = max(1, end_idx - start_idx)
+            aligned_power = np.zeros(total_expected_steps, dtype=float)
+            if actual_span == n_raw:
+                aligned_power[start_idx:end_idx] = raw_vals[:actual_span]
+            else:
+                x_old = np.linspace(0.0, 1.0, n_raw)
+                x_new = np.linspace(0.0, 1.0, actual_span)
+                aligned_power[start_idx:end_idx] = np.interp(x_new, x_old, raw_vals)
+
+            is_gap_mask = np.ones(total_expected_steps, dtype=bool)
+            is_gap_mask[start_idx:end_idx] = False
+            active_start_ts = pd.Timestamp(ref_index[start_idx])
+            active_end_ts = pd.Timestamp(ref_index[end_idx - 1])
+            recorded_days = min(365.0, float(actual_span) * 0.25 / 24.0)
+            source_duration_days = recorded_days
+            active_months = sorted({int(m) for m in ref_index[start_idx:end_idx].month.unique()})
+            is_full_year = bool(recorded_days >= FULL_YEAR_MIN_DAYS)
 
     # Classifications
     energy_kwh = aligned_power * 0.25
@@ -207,6 +265,12 @@ def normalize_load_profile_2025(
         total_steps=total_expected_steps,
         step_hours=0.25,
         is_gap=is_gap_mask,
+        active_start_ts=active_start_ts,
+        active_end_ts=active_end_ts,
+        recorded_days=round(float(recorded_days), 2),
+        active_months=active_months,
+        is_full_year=bool(is_full_year),
+        source_duration_days=round(float(source_duration_days), 2),
     )
 
     diagnostics = {
@@ -218,6 +282,8 @@ def normalize_load_profile_2025(
         "mean_power_kw": float(np.mean(aligned_power)),
         "gap_intervals_count": int(np.sum(is_gap_mask)),
         "gap_hours": float(np.sum(is_gap_mask) * 0.25),
+        "recorded_days": round(float(recorded_days), 2),
+        "is_full_year": bool(is_full_year),
     }
 
     return load_obj, diagnostics

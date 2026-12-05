@@ -24,6 +24,7 @@ from .state_and_helpers import (
     refresh_bottleneck_table_configured_status,
     determine_smart_modular_units,
     _load_fingerprint,
+    _extract_active_simulation_arrays,
     _rules_tuple,
     _activate_module_callback,
     _apply_bess_quick_size,
@@ -222,39 +223,59 @@ def _render_battery_reference_fragment(
             )
         )
         if needs_recompute:
+            cov_ts, cov_load, cov_gap, _, _ = _extract_active_simulation_arrays(load_series)
             cov_res = compute_battery_coverage_curve(
-                load_kw=load_series.power_kw,
-                timestamps=load_series.timestamps,
+                load_kw=cov_load,
+                timestamps=cov_ts,
                 system_cfg=cur_sys_ref,
                 rules_cfg=cur_rules_ref,
                 fixed_power_kw=req_power,
                 full_100_gross_kwh=req_gross,
                 standalone_mode=is_sa,
                 include_generator=include_gen,
-                is_gap=getattr(load_series, "is_gap", None),
+                is_gap=cov_gap,
             )
             st.session_state["comb_cached_bess_cov_curve"] = cov_res
             st.session_state["comb_bess_cov_fp"] = cov_fp
         else:
             cov_res = cached_cov
 
-    # Coverage-based Quick-Apply Buttons (all keep 100% Max Peak Power kW fixed)
+    # Coverage-based Quick-Apply Buttons + Preliminary Excel Verification (all keep 100% Peak Power kW fixed)
     coupled_scope = (
         "With Solar + Generator"
         if include_gen
         else "With Solar (Without Generator)"
     )
     scope_label = "Battery Alone" if is_sa else coupled_scope
+    prelim_gross_kwh = float(
+        getattr(dual_bess, "standalone_preliminary_kwh" if is_sa else "coupled_preliminary_kwh", 0.0)
+    )
+    prelim_net_kwh = float(
+        getattr(dual_bess, "standalone_single_event_net_kwh" if is_sa else "coupled_single_event_net_kwh", 0.0)
+    )
+    if prelim_gross_kwh <= 0.0:
+        prelim_gross_kwh = float(
+            dual_bess.standalone_single_event_kwh if is_sa else dual_bess.coupled_single_event_kwh
+        )
+        if prelim_net_kwh <= 0.0 and prelim_gross_kwh > 0.0 and cur_sys_ref is not None:
+            dod_fb = max(0.05, (float(cur_sys_ref.max_soc_pct) - float(cur_sys_ref.min_soc_pct)) / 100.0)
+            eta_fb = (float(np.clip(cur_sys_ref.round_trip_efficiency_pct, 50.0, 100.0)) / 100.0) ** 0.5
+            prelim_net_kwh = round(prelim_gross_kwh * dod_fb * eta_fb, 1)
+
     if cov_res is not None and cov_res.has_exceedance:
         sweet_cov = float(cov_res.sweet_spot_coverage_pct)
         sweet_pt = cov_res.interpolate(sweet_cov)
-        alt_cov = 90.0 if abs(sweet_cov - 95.0) < 0.5 else 95.0
-        alt_pt = cov_res.interpolate(alt_cov)
+        prelim_ref_note = (
+            f" (covers **{prelim_net_kwh:,.1f} kWh** raw net max single Grid Excess phase under an ideal 100% battery)"
+            if prelim_net_kwh > 0.0
+            else ""
+        )
         st.caption(
             f"**Quick Apply ({scope_label} | All keep 100% Peak Power {req_power:,.1f} kW):** "
             f"Compare 100% Zero-Overload against the cost-optimal Sweet Spot "
             f"(**{sweet_cov:.0f}% overload covered**, **-{sweet_pt.capacity_saved_pct:.0f}% battery size**) "
-            f"or {alt_cov:.0f}% coverage — or fine-tune any target below."
+            f"or the **Preliminary** Excel verification size (**{prelim_gross_kwh:,.1f} kWh** nameplate{prelim_ref_note}) "
+            f"— or fine-tune any target below."
         )
         q_col1, q_col2, q_col3 = st.columns(3)
         with q_col1:
@@ -281,14 +302,21 @@ def _render_battery_reference_fragment(
                 _apply_bess_quick_size(sweet_pt.gross_kwh, req_power)
                 st.rerun()
         with q_col3:
+            prelim_help = (
+                f"Verification / control scenario (not for final sizing): sizes the battery nameplate to "
+                f"{prelim_gross_kwh:,.1f} kWh / {req_power:,.1f} kW so it covers the single largest Grid Excess "
+                f"phase ({prelim_net_kwh:,.1f} kWh raw net excess under an ideal 100% battery and {req_power:,.1f} kW "
+                f"peak power violation) for 1:1 comparison with Excel calculations."
+            )
             if st.button(
-                f"Apply {alt_cov:.0f}% Covered ({alt_pt.gross_kwh:,.0f} kWh / {req_power:,.1f} kW)",
+                f"Apply Preliminary ({prelim_gross_kwh:,.1f} kWh / {req_power:,.1f} kW)",
+                icon=":material/science:",
                 use_container_width=True,
-                disabled=not is_active,
-                key="comb_bess_btn_apply_high_cov",
+                disabled=(not is_active or prelim_gross_kwh <= 0.05),
+                key="comb_bess_btn_apply_preliminary",
+                help=prelim_help,
             ):
-                st.session_state["comb_bess_cov_tradeoff_slider"] = float(alt_cov)
-                _apply_bess_quick_size(alt_pt.gross_kwh, req_power)
+                _apply_bess_quick_size(prelim_gross_kwh, req_power)
                 st.rerun()
     else:
         if st.button(
@@ -483,24 +511,27 @@ def render_subtab3_battery(load_series: LoadSeries2025) -> None:
         round(float(cur_sys.round_trip_efficiency_pct), 2),
         _rules_tuple(cur_rules),
     )
+    act_ts, act_load, act_gap, rec_days_b, is_full_yr_b = _extract_active_simulation_arrays(load_series)
     if (
         st.session_state.get("comb_bess_sizing_fp") != bess_sizing_fp
         or "comb_cached_dual_bess_pair" not in st.session_state
     ):
         dual_no_gen = compute_dual_battery_sizing(
-            load_kw=load_series.power_kw,
+            load_kw=act_load,
             system_cfg=cur_sys,
             rules_cfg=cur_rules,
-            is_gap=getattr(load_series, "is_gap", None),
+            is_gap=act_gap,
             include_generator_in_coupled=False,
+            timestamps=act_ts,
         )
         if cur_sys.enable_generator and cur_sys.generator_rated_kw > 0.0:
             dual_with_gen = compute_dual_battery_sizing(
-                load_kw=load_series.power_kw,
+                load_kw=act_load,
                 system_cfg=cur_sys,
                 rules_cfg=cur_rules,
-                is_gap=getattr(load_series, "is_gap", None),
+                is_gap=act_gap,
                 include_generator_in_coupled=True,
+                timestamps=act_ts,
             )
         else:
             dual_with_gen = dual_no_gen
@@ -650,19 +681,21 @@ def render_subtab3_battery(load_series: LoadSeries2025) -> None:
             cur_sys.round_trip_efficiency_pct = float(rte_val)
             if so_c_changed:
                 dual_no_gen = compute_dual_battery_sizing(
-                    load_kw=load_series.power_kw,
+                    load_kw=act_load,
                     system_cfg=cur_sys,
                     rules_cfg=cur_rules,
-                    is_gap=getattr(load_series, "is_gap", None),
+                    is_gap=act_gap,
                     include_generator_in_coupled=False,
+                    timestamps=act_ts,
                 )
                 if cur_sys.enable_generator and cur_sys.generator_rated_kw > 0.0:
                     dual_with_gen = compute_dual_battery_sizing(
-                        load_kw=load_series.power_kw,
+                        load_kw=act_load,
                         system_cfg=cur_sys,
                         rules_cfg=cur_rules,
-                        is_gap=getattr(load_series, "is_gap", None),
+                        is_gap=act_gap,
                         include_generator_in_coupled=True,
+                        timestamps=act_ts,
                     )
                 else:
                     dual_with_gen = dual_no_gen
@@ -682,9 +715,6 @@ def render_subtab3_battery(load_series: LoadSeries2025) -> None:
         cfg_kwh = float(cur_sys.battery_capacity_kwh) if is_active else 0.0
         req_kw = dual_bess.coupled_100_kw
         req_kwh = dual_bess.coupled_100_kwh
-        rech_kw_avail = dual_bess.coupled_recharge_headroom_kw
-        rech_kwh_avail = dual_bess.coupled_recharge_headroom_kwh
-        req_rech_kwh = float(getattr(dual_bess, "coupled_required_recharge_kwh", 0.0))
 
         pass_power = cfg_kw >= (req_kw - 0.1)
         pass_capacity = cfg_kwh >= (req_kwh - 0.5)
@@ -701,7 +731,7 @@ def render_subtab3_battery(load_series: LoadSeries2025) -> None:
             and abs(float(sim_cached.system_config.battery_capacity_kwh) - cfg_kwh) < 1.0
             and abs(float(sim_cached.system_config.battery_power_kw) - cfg_kw) < 0.5
         ):
-            gaps = getattr(load_series, "is_gap", None)
+            gaps = getattr(sim_cached, "is_gap", None)
             soc_arr = np.asarray(sim_cached.bess_soc_pct, dtype=float)
             valid_soc = soc_arr[~np.asarray(gaps, dtype=bool)] if gaps is not None and len(gaps) == len(soc_arr) else soc_arr
             if valid_soc.size > 0:
@@ -712,12 +742,12 @@ def render_subtab3_battery(load_series: LoadSeries2025) -> None:
             if (
                 cur_sys.enable_solar
                 and sim_cached is not None
-                and len(getattr(sim_cached, "load_kw", [])) == len(load_series.power_kw)
+                and len(getattr(sim_cached, "load_kw", [])) == len(act_load)
             ):
-                p_for_rech = np.maximum(0.0, np.asarray(load_series.power_kw, dtype=float) - np.asarray(sim_cached.solar_direct_kw, dtype=float))
+                p_for_rech = np.maximum(0.0, act_load - np.asarray(sim_cached.solar_direct_kw, dtype=float))
                 extra_rech = np.asarray(sim_cached.solar_surplus_kw, dtype=float)
             else:
-                p_for_rech = np.asarray(load_series.power_kw, dtype=float)
+                p_for_rech = act_load
                 extra_rech = None
             allow_grid_rech_b3 = (
                 cur_rules.rule3_charging_sources in ("solar_and_grid", "all_sources")
@@ -734,7 +764,7 @@ def render_subtab3_battery(load_series: LoadSeries2025) -> None:
                 round_trip_efficiency_pct=float(cur_sys.round_trip_efficiency_pct),
                 extra_recharge_kw=extra_rech,
                 allow_grid_recharge=allow_grid_rech_b3,
-                is_gap=getattr(load_series, "is_gap", None),
+                is_gap=act_gap,
             )
         else:
             pass_rech_inv = True
@@ -745,7 +775,7 @@ def render_subtab3_battery(load_series: LoadSeries2025) -> None:
         hdr_c1, hdr_c2 = st.columns([2.4, 1.4])
         with hdr_c1:
             st.markdown("##### :material/fact_check: 3. System Limit Check")
-            st.caption("Checks whether inverter discharge power, storage capacity, and recharge headroom cover every peak.")
+            st.caption("Checks whether inverter discharge power, storage capacity, and recharge power cover every peak.")
         with hdr_c2:
             st.write("")
             if "comb_bess_include_gen_toggle_b3" not in st.session_state:
@@ -800,7 +830,7 @@ def render_subtab3_battery(load_series: LoadSeries2025) -> None:
                 diag_reasons.append(
                     "**Recharge Headroom Deficit:** Available below-limit periods cannot refill all consecutive peaks cleanly without Solar or Generator support."
                 )
-            reason_body = "  \n".join(diag_reasons) if diag_reasons else "Check the 4 items below."
+            reason_body = "  \n".join(diag_reasons) if diag_reasons else "Check the 3 items below."
             if not include_gen and cur_sys.enable_generator and cur_sys.generator_rated_kw > 0:
                 st.warning(
                     f":material/warning: **Battery Alone Insufficient for All Peaks (Without Generator)**  \n{reason_body}"
@@ -815,8 +845,8 @@ def render_subtab3_battery(load_series: LoadSeries2025) -> None:
                     f":material/warning: **Remaining Overload Expected**  \n{reason_body}"
                 )
 
-        # 4 Diagnostic Check Cards (1:1 visual match with BESS Sandbox layout)
-        chk_col1, chk_col2, chk_col3, chk_col4 = st.columns(4)
+        # 3 Diagnostic Check Cards (Inverter Discharge, Storage Capacity, Recharge Power)
+        chk_col1, chk_col2, chk_col3 = st.columns(3)
         with chk_col1:
             icon_p = ":material/check_circle:" if pass_power else ":material/error:"
             delta_kw = cfg_kw - req_kw
@@ -841,6 +871,11 @@ def render_subtab3_battery(load_series: LoadSeries2025) -> None:
                 delta_color="normal" if pass_capacity else "inverse",
                 help="Minimum nameplate storage capacity required across consecutive peak days without sufficient recharge time.",
             )
+            if live_min_soc_pct is not None:
+                st.caption(
+                    f"Observed Min SoC: **{live_min_soc_pct:.1f}%** "
+                    f"(Limit: {cur_sys.min_soc_pct:.0f}%–{cur_sys.max_soc_pct:.0f}%)"
+                )
         with chk_col3:
             icon_r = ":material/check_circle:" if pass_rech_inv else ":material/error:"
             delta_rech = cfg_kw - req_rech_p
@@ -852,18 +887,6 @@ def render_subtab3_battery(load_series: LoadSeries2025) -> None:
                 delta=f"Req: {req_rech_p:,.1f} kW ({delta_rech_str})",
                 delta_color="normal" if pass_rech_inv else "inverse",
                 help="Inverter recharge power capability to replenish the battery buffer during off-peak periods.",
-            )
-        with chk_col4:
-            icon_h = ":material/check_circle:" if pass_recharge else ":material/error:"
-            margin_rech = rech_kwh_avail - req_rech_kwh
-            margin_rech_str = f"+{margin_rech:,.1f} kWh/yr" if margin_rech >= 0 else f"-{abs(margin_rech):,.1f} kWh/yr"
-            st.markdown(f"**{icon_h} Grid Recharge Headroom**")
-            st.metric(
-                label="Configured vs. Required",
-                value=f"{rech_kwh_avail:,.1f} kWh/yr",
-                delta=f"Req: {req_rech_kwh:,.1f} kWh/yr ({margin_rech_str})",
-                delta_color="normal" if pass_recharge else "inverse",
-                help="Total cumulative annual energy available below the grid limit for battery recharging.",
             )
 
         with st.expander(":material/table_chart: Sizing Comparison Table", expanded=False):

@@ -260,7 +260,8 @@ def _render_master_dispatch_chart_fragment(sim_res) -> None:
                     for ck, cv in DEFAULT_POWERFLOW_COLORS.items():
                         st.session_state[f"comb_clr_{ck}"] = cv
                     st.rerun(scope="fragment")
-            if updated_colors != st.session_state.get("comb_powerflow_colors"):
+            prev_colors = st.session_state.setdefault("comb_powerflow_colors", dict(color_overrides))
+            if updated_colors != prev_colors:
                 st.session_state["comb_powerflow_colors"] = updated_colors
                 st.rerun(scope="fragment")
 

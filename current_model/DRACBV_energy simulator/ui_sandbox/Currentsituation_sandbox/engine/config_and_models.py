@@ -15,9 +15,11 @@ Defines strict domain models and data structures without business calculation lo
 
 from dataclasses import dataclass, field
 from enum import Enum
-from typing import List, Dict, Any, Optional
+from typing import List, Dict, Any, Optional, Tuple
 import numpy as np
 import pandas as pd
+
+FULL_YEAR_MIN_DAYS: float = 350.0
 
 
 class TariffStage(str, Enum):
@@ -48,6 +50,12 @@ class LoadSeries2025:
     step_hours: float = 0.25
     tou_window_codes: Optional[np.ndarray] = None  # Optional 3-window code array: 0=Off-Peak/Valle, 1=Peak/Pico, 2=Shoulder/Resto
     is_gap: Optional[np.ndarray] = None            # 35,040 boolean array (True where timestamp is a data gap)
+    active_start_ts: Optional[pd.Timestamp] = None
+    active_end_ts: Optional[pd.Timestamp] = None
+    recorded_days: float = 365.0
+    active_months: Optional[List[int]] = None
+    is_full_year: bool = True
+    source_duration_days: float = 365.0
 
     def __post_init__(self):
         if len(self.power_kw) != self.total_steps:
@@ -65,6 +73,22 @@ class LoadSeries2025:
             self.is_gap = np.zeros(self.total_steps, dtype=bool)
         elif len(self.is_gap) != self.total_steps:
             raise ValueError("is_gap boolean array count mismatch.")
+        if self.active_months is None:
+            self.active_months = list(range(1, 13))
+
+    @property
+    def active_slice_bounds(self) -> Tuple[int, int]:
+        """Returns `(start_idx, end_idx)` into `timestamps`/`power_kw` for the active recorded period."""
+        n = len(self.timestamps)
+        if n == 0:
+            return (0, 0)
+        if self.is_full_year or self.active_start_ts is None or self.active_end_ts is None:
+            return (0, n)
+        s_idx = int(self.timestamps.searchsorted(self.active_start_ts, side="left"))
+        e_idx = int(self.timestamps.searchsorted(self.active_end_ts, side="right"))
+        s_idx = max(0, min(n - 1, s_idx))
+        e_idx = max(s_idx + 1, min(n, e_idx))
+        return (s_idx, e_idx)
 
     @property
     def total_energy_kwh(self) -> float:

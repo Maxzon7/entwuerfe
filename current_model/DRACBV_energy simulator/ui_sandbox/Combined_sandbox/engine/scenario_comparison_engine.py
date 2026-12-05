@@ -120,15 +120,19 @@ def format_currency_value(
     return fmt_curr(val, currency_code=currency_code, decimals=decimals, signed=signed)
 
 
-def build_load_fingerprint_from_series(load_series: Any) -> Tuple[int, float, float]:
-    """Returns a fast O(1) tuple fingerprint of an active 35,040-step load series."""
+def build_load_fingerprint_from_series(load_series: Any) -> Tuple[int, float, float, float, int]:
+    """Returns a fast O(1) tuple fingerprint of an active load series & recorded period."""
     power_kw = getattr(load_series, "power_kw", np.zeros(0, dtype=float))
     total_kwh = getattr(load_series, "total_energy_kwh", float(np.sum(power_kw) * 0.25))
     peak_kw = getattr(load_series, "peak_demand_kw", float(np.max(power_kw)) if len(power_kw) > 0 else 0.0)
+    bounds = getattr(load_series, "active_slice_bounds", (0, len(power_kw)))
+    rec_days = float(getattr(load_series, "recorded_days", 365.0) or 365.0)
     return (
         len(power_kw),
         round(float(total_kwh), 2),
         round(float(peak_kw), 2),
+        round(rec_days, 2),
+        int(bounds[0]),
     )
 
 

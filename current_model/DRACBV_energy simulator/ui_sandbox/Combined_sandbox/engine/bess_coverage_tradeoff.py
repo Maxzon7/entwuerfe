@@ -21,6 +21,7 @@ from .dispatch_simulation import _execute_coupled_dispatch_arrays
 from .formatting import fmt_num
 from .models_and_presets import CombinedSystemConfig, InteractionRulesConfig
 from .solar_and_sizing import (
+    _cluster_deficit_kernel,
     derive_solar_sizing_and_formula,
     get_unit_solar_generation_profile,
 )
@@ -391,3 +392,74 @@ def compute_battery_coverage_curve(
         )
     res.summary_table_df = pd.DataFrame(summary_rows, columns=COVERAGE_TRADEOFF_SUMMARY_COLUMNS)
     return res
+
+
+def evaluate_bess_recharge_power_check(
+    net_load_kw: np.ndarray,
+    grid_limit_kw: float,
+    configured_kwh: float,
+    configured_charge_kw: float,
+    required_ideal_gross_kwh: float,
+    min_soc_pct: float,
+    max_soc_pct: float,
+    round_trip_efficiency_pct: float,
+    extra_recharge_kw: Optional[np.ndarray] = None,
+    allow_grid_recharge: bool = True,
+    step_hours: float = 0.25,
+    is_gap: Optional[np.ndarray] = None,
+) -> Tuple[bool, float]:
+    """
+    Evaluates Criterion 4 (Recharge Inverter Power) against multi-peak cluster recovery
+    using the exact same logic as BESS_sandbox `evaluate_comprehensive_bottlenecks`.
+    Returns `(passed, required_charge_kw)`.
+    """
+    p = np.maximum(0.0, np.nan_to_num(np.asarray(net_load_kw, dtype=float), nan=0.0))
+    n = len(p)
+    if n == 0:
+        return True, round(max(0.0, float(configured_charge_kw)), 1)
+
+    dt = float(step_hours)
+    lim = float(grid_limit_kw)
+    gap_mask = (
+        np.asarray(is_gap, dtype=bool)
+        if is_gap is not None and len(is_gap) == n
+        else np.zeros(n, dtype=bool)
+    )
+    min_soc = float(np.clip(min_soc_pct, 0.0, 50.0))
+    max_soc = float(np.clip(max_soc_pct, min_soc + 5.0, 100.0))
+    dod = max(0.05, (max_soc - min_soc) / 100.0)
+    rte = float(np.clip(round_trip_efficiency_pct, 50.0, 100.0)) / 100.0
+    eta_dis = math.sqrt(rte)
+    eta_chg = math.sqrt(rte)
+
+    extra_chg = (
+        np.maximum(0.0, np.asarray(extra_recharge_kw, dtype=float))
+        if extra_recharge_kw is not None and len(extra_recharge_kw) == n
+        else np.zeros(n, dtype=float)
+    )
+    grid_headroom = np.maximum(0.0, lim - p) if allow_grid_recharge else np.zeros(n, dtype=float)
+    avail_rech_kw_arr = np.where(p <= lim, grid_headroom + extra_chg, extra_chg)
+    avail_rech_kw_arr[gap_mask] = 0.0
+
+    p_chg = max(0.0, float(configured_charge_kw))
+    e_cfg, _ = _cluster_deficit_kernel(
+        p, avail_rech_kw_arr, lim, eta_dis, eta_chg, p_chg, dt, gap_mask
+    )
+    gross_cfg = e_cfg / dod
+    target_gross = max(float(configured_kwh), float(required_ideal_gross_kwh))
+    passed = gross_cfg <= target_gross + 0.5
+    if passed:
+        return True, round(p_chg, 1)
+
+    lo = p_chg
+    hi = max(lo, float(np.max(avail_rech_kw_arr)) if n > 0 else lo)
+    for _ in range(14):
+        mid = 0.5 * (lo + hi)
+        e_mid, _ = _cluster_deficit_kernel(
+            p, avail_rech_kw_arr, lim, eta_dis, eta_chg, mid, dt, gap_mask
+        )
+        if (e_mid / dod) <= target_gross + 0.5:
+            hi = mid
+        else:
+            lo = mid
+    return False, round(float(hi), 1)

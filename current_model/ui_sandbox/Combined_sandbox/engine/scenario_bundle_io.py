@@ -86,6 +86,7 @@ from .solar_and_sizing import (
     compute_dual_battery_sizing,
     compute_dual_generator_sizing,
     get_unit_solar_generation_profile,
+    slice_unit_solar_to_timestamps,
 )
 
 
@@ -348,21 +349,32 @@ def build_scenario_bundle_bytes(
         evaluate_combined_financials(sim_res, financial_cfg)
 
     # Ensure Dual BESS pair is warm so Tab 3 opens instantaneously on reload
+    b_s, b_e = getattr(load_series, "active_slice_bounds", (0, len(load_series.power_kw)))
+    act_load_kw = np.asarray(load_series.power_kw[b_s:b_e], dtype=float)
+    act_ts_idx = load_series.timestamps[b_s:b_e]
+    raw_gap = getattr(load_series, "is_gap", None)
+    act_gap_arr = (
+        np.asarray(raw_gap[b_s:b_e], dtype=bool)
+        if raw_gap is not None and len(raw_gap) == len(load_series.power_kw)
+        else np.zeros(len(act_load_kw), dtype=bool)
+    )
     if dual_bess_pair is None:
         d_no = compute_dual_battery_sizing(
-            load_kw=load_series.power_kw,
+            load_kw=act_load_kw,
             system_cfg=system_cfg,
             rules_cfg=rules_cfg,
-            is_gap=getattr(load_series, "is_gap", None),
+            is_gap=act_gap_arr,
             include_generator_in_coupled=False,
+            timestamps=act_ts_idx,
         )
         if system_cfg.enable_generator and system_cfg.generator_rated_kw > 0.0:
             d_with = compute_dual_battery_sizing(
-                load_kw=load_series.power_kw,
+                load_kw=act_load_kw,
                 system_cfg=system_cfg,
                 rules_cfg=rules_cfg,
-                is_gap=getattr(load_series, "is_gap", None),
+                is_gap=act_gap_arr,
                 include_generator_in_coupled=True,
+                timestamps=act_ts_idx,
             )
         else:
             d_with = d_no
@@ -377,24 +389,24 @@ def build_scenario_bundle_bytes(
 
     if bess_cov_curve is None:
         bess_cov_curve = compute_battery_coverage_curve(
-            load_kw=load_series.power_kw,
-            timestamps=load_series.timestamps,
+            load_kw=act_load_kw,
+            timestamps=act_ts_idx,
             system_cfg=system_cfg,
             rules_cfg=rules_cfg,
             fixed_power_kw=req_power,
             full_100_gross_kwh=req_gross,
             standalone_mode=is_sa,
             include_generator=bess_include_gen,
-            is_gap=getattr(load_series, "is_gap", None),
+            is_gap=act_gap_arr,
         )
 
     if dual_gen is None:
         dual_gen = compute_dual_generator_sizing(
-            load_kw=load_series.power_kw,
-            timestamps=load_series.timestamps,
+            load_kw=act_load_kw,
+            timestamps=act_ts_idx,
             system_cfg=system_cfg,
             rules_cfg=rules_cfg,
-            is_gap=getattr(load_series, "is_gap", None),
+            is_gap=act_gap_arr,
         )
 
     # Retrieve (or warm) 1 kWp unit solar profile for offline live editing
@@ -536,6 +548,8 @@ def build_scenario_bundle_bytes(
             "holidays_df": _df_to_payload(synthetic_holidays_df),
         }
 
+    act_s_ts = getattr(load_series, "active_start_ts", None)
+    act_e_ts = getattr(load_series, "active_end_ts", None)
     manifest = {
         "format": SCENARIO_BUNDLE_FORMAT,
         "version": SCENARIO_BUNDLE_VERSION,
@@ -545,6 +559,14 @@ def build_scenario_bundle_bytes(
         "load_label": str(load_label or "Active Load Profile"),
         "tab1_active_source": str(tab1_active_source or "csv"),
         "canonical_2025_ts": canonical_2025_ts,
+        "load_series_meta": {
+            "active_start_ts": act_s_ts.isoformat() if act_s_ts is not None else None,
+            "active_end_ts": act_e_ts.isoformat() if act_e_ts is not None else None,
+            "recorded_days": float(getattr(load_series, "recorded_days", 365.0) or 365.0),
+            "active_months": [int(m) for m in (getattr(load_series, "active_months", None) or range(1, 13))],
+            "is_full_year": bool(getattr(load_series, "is_full_year", True)),
+            "source_duration_days": float(getattr(load_series, "source_duration_days", 365.0) or 365.0),
+        },
         "unit_solar_meta": {
             "spec_yield": float(unit_spec_yield),
             "source_label": str(unit_sol_label),
@@ -648,6 +670,9 @@ def load_scenario_bundle_bytes(raw_bytes: bytes) -> Dict[str, Any]:
             if "load_is_gap" in npz_files
             else np.zeros(n_steps, dtype=bool)
         )
+        ls_meta = manifest.get("load_series_meta") or {}
+        act_s_raw = ls_meta.get("active_start_ts")
+        act_e_raw = ls_meta.get("active_end_ts")
         load_series = LoadSeries2025(
             timestamps=ts_idx,
             power_kw=load_power_kw,
@@ -660,7 +685,18 @@ def load_scenario_bundle_bytes(raw_bytes: bytes) -> Dict[str, Any]:
                 else None
             ),
             is_gap=load_is_gap,
+            active_start_ts=pd.Timestamp(act_s_raw) if act_s_raw else None,
+            active_end_ts=pd.Timestamp(act_e_raw) if act_e_raw else None,
+            recorded_days=float(ls_meta.get("recorded_days", 365.0) or 365.0),
+            active_months=[int(m) for m in ls_meta.get("active_months", list(range(1, 13)))],
+            is_full_year=bool(ls_meta.get("is_full_year", True)),
+            source_duration_days=float(ls_meta.get("source_duration_days", 365.0) or 365.0),
         )
+        b_s, b_e = load_series.active_slice_bounds
+        sim_ts_idx = ts_idx[b_s:b_e]
+        sim_load_default = load_power_kw[b_s:b_e].copy()
+        sim_gap_default = load_is_gap[b_s:b_e].copy()
+        sim_n_steps = len(sim_ts_idx)
 
         system_cfg = _dataclass_from_dict(CombinedSystemConfig, configs.get("system_config"))
         rules_cfg = _dataclass_from_dict(InteractionRulesConfig, configs.get("rules_config"))
@@ -689,7 +725,7 @@ def load_scenario_bundle_bytes(raw_bytes: bytes) -> Dict[str, Any]:
             if k in npz_files:
                 return np.asarray(npz[k], dtype=default_dtype).copy()
             if name in zero_sim_set:
-                return np.zeros(n_steps, dtype=default_dtype)
+                return np.zeros(sim_n_steps, dtype=default_dtype)
             return None
 
         dfs = {name: _df_from_payload(caches.get("sim_dataframes", {}).get(name)) for name in _SIM_DATAFRAMES}
@@ -703,8 +739,8 @@ def load_scenario_bundle_bytes(raw_bytes: bytes) -> Dict[str, Any]:
             rules_config=rules_cfg,
             solar_derivation=solar_deriv,
             kpis=tech_kpis,
-            timestamps=ts_idx,
-            load_kw=_get_sim_arr("load_kw") if _get_sim_arr("load_kw") is not None else load_power_kw.copy(),
+            timestamps=sim_ts_idx,
+            load_kw=_get_sim_arr("load_kw") if _get_sim_arr("load_kw") is not None else sim_load_default,
             solar_gen_kw=_get_sim_arr("solar_gen_kw"),
             solar_direct_kw=_get_sim_arr("solar_direct_kw"),
             solar_surplus_kw=_get_sim_arr("solar_surplus_kw"),
@@ -722,16 +758,19 @@ def load_scenario_bundle_bytes(raw_bytes: bytes) -> Dict[str, Any]:
             gen_running_mask=(
                 np.asarray(npz["sim_gen_running_mask"], dtype=bool).copy()
                 if "sim_gen_running_mask" in npz_files
-                else np.zeros(n_steps, dtype=bool)
+                else np.zeros(sim_n_steps, dtype=bool)
             ),
             grid_import_kw=_get_sim_arr("grid_import_kw"),
             unmet_overload_kw=_get_sim_arr("unmet_overload_kw"),
             is_gap=(
                 np.asarray(npz["sim_is_gap"], dtype=bool).copy()
                 if "sim_is_gap" in npz_files
-                else load_is_gap.copy()
+                else sim_gap_default
             ),
             solar_potential_kw=_get_sim_arr("solar_potential_kw"),
+            recorded_days=float(load_series.recorded_days),
+            is_full_year=bool(load_series.is_full_year),
+            active_months=list(load_series.active_months or range(1, 13)),
             summary_table_df=dfs["summary_table_df"],
             monthly_balance_df=dfs["monthly_balance_df"],
             bess_bottleneck_df=dfs["bess_bottleneck_df"],

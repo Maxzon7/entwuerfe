@@ -30,6 +30,9 @@ from .phase_overlay_helpers import (
     build_grid_import_excess_hover_suffix,
     build_solar_direct_label_traces,
     build_solar_production_label_traces,
+    compact_dispatch_arrays_for_chart,
+    resolve_dispatch_focus_window,
+    slice_hover_text,
 )
 from .phase_focus_charts import apply_phase_focus_highlight
 
@@ -158,16 +161,15 @@ def compute_focus_range_for_timestamps(
     timestamps: pd.DatetimeIndex,
     load_kw: np.ndarray,
     days: float = 7.0,
+    soc_pct: Optional[np.ndarray] = None,
+    enable_battery: bool = False,
+    max_soc_pct: float = 95.0,
 ) -> Optional[List[str]]:
-    """Initial x-range centered on the annual peak load (default: one week)."""
-    if len(load_kw) == 0 or len(timestamps) == 0:
-        return None
-    idx = int(np.argmax(load_kw))
-    half = pd.Timedelta(days=days / 2.0)
-    ts = pd.to_datetime(timestamps)
-    start = max(ts[0], ts[idx] - half)
-    end = min(ts[-1], start + 2 * half)
-    return [start.isoformat(), end.isoformat()]
+    """Initial x-range centered on deepest battery SoC dip (when BESS discharges) or peak load."""
+    return resolve_dispatch_focus_window(
+        timestamps=timestamps, load_kw=load_kw, days=days,
+        soc_pct=soc_pct, enable_battery=enable_battery, max_soc_pct=max_soc_pct,
+    )
 
 
 def create_combined_dispatch_soc_figure(
@@ -231,39 +233,48 @@ def create_combined_dispatch_soc_figure(
     soc_kwh = np.asarray(sim_res.bess_energy_kwh, dtype=np.float32)
     gen_active_pct = np.where(sim_res.gen_running_mask, np.float32(100.0), np.float32(0.0))
 
-    # Mask measurement data gaps so Plotly leaves intervals blank without WebGL fill polygons
-    is_gap = getattr(sim_res, "is_gap", None)
-    gap_b: Optional[np.ndarray] = None
-    if is_gap is not None and np.any(is_gap):
-        gap_b = np.asarray(is_gap, dtype=bool)
-        p_load = np.where(gap_b, np.nan, p_load)
-        p_solar_prod = np.where(gap_b, np.nan, p_solar_prod)
-        p_solar_pot = np.where(gap_b, np.nan, p_solar_pot)
-        p_solar_dir = _mask_gap_for_webgl_fill(p_solar_dir, gap_b)
-        p_bess_dis = _mask_gap_for_webgl_fill(p_bess_dis, gap_b)
-        p_bess_chg = _mask_gap_for_webgl_fill(p_bess_chg, gap_b)
-        p_unmet = _mask_gap_for_webgl_fill(p_unmet, gap_b)
-        p_gen_out = _mask_gap_for_webgl_fill(p_gen_out, gap_b)
-        p_grid_imp = np.where(gap_b, np.nan, p_grid_imp)
-        soc_pct = np.where(gap_b, np.nan, soc_pct)
-        soc_kwh = np.where(gap_b, np.nan, soc_kwh)
-        gen_active_pct = _mask_gap_for_webgl_fill(gen_active_pct, gap_b)
-
-    cfg = sim_res.system_config
-    rules = sim_res.rules_config
+    cfg, rules = sim_res.system_config, sim_res.rules_config
     c = _resolve_colors(color_overrides)
+    is_gap = getattr(sim_res, "is_gap", None)
+    gap_b: Optional[np.ndarray] = np.asarray(is_gap, dtype=bool) if is_gap is not None and np.any(is_gap) else None
 
     has_grid_excess = p_unmet.size > 0 and float(np.nanmax(np.nan_to_num(p_unmet, nan=0.0))) > 0.05
-    exc_phase = (
-        extract_grid_excess_phase_events(sim_res, merge_gap_steps=merge_excess_gap_steps)
-        if has_grid_excess
-        else None
-    )
+    exc_phase = extract_grid_excess_phase_events(sim_res, merge_gap_steps=merge_excess_gap_steps) if has_grid_excess else None
     grid_imp_hover_suffix = (
         build_grid_import_excess_hover_suffix(p_unmet_raw, exc_phase.excess_hover_suffix)
         if exc_phase is not None
         else [""] * len(ts)
     )
+    sol_phase = extract_combined_solar_phase_events(sim_res) if cfg.enable_solar else None
+    phase_res = extract_bess_phase_events(sim_res, merge_gap_steps=merge_phase_gap_steps) if cfg.enable_battery else None
+    x_poly, y_poly = (
+        build_grid_excess_above_limit_band(
+            timestamps=ts, grid_import_kw=p_grid_imp_raw,
+            unmet_overload_kw=p_unmet_raw, grid_limit_kw=float(cfg.grid_limit_kw), gap_mask=gap_b,
+        )
+        if has_grid_excess
+        else ([], [])
+    )
+
+    ts, compacted, gap_b, keep_idx = compact_dispatch_arrays_for_chart(
+        ts,
+        {
+            "p_load": p_load, "p_solar_prod": p_solar_prod, "p_solar_pot": p_solar_pot,
+            "p_solar_dir": p_solar_dir, "p_bess_dis": p_bess_dis, "p_bess_chg": p_bess_chg,
+            "p_unmet": p_unmet, "p_gen_out": p_gen_out, "p_grid_imp": p_grid_imp,
+            "soc_pct": soc_pct, "soc_kwh": soc_kwh, "gen_active_pct": gen_active_pct,
+        },
+        line_keys=("p_load", "p_solar_prod", "p_solar_pot", "p_grid_imp", "soc_pct", "soc_kwh"),
+        webgl_fill_keys=("p_solar_dir", "p_bess_dis", "p_bess_chg", "p_unmet", "p_gen_out", "gen_active_pct"),
+        gap_mask=gap_b,
+    )
+    p_load, p_solar_prod = compacted["p_load"], compacted["p_solar_prod"]
+    p_solar_pot, p_solar_dir = compacted["p_solar_pot"], compacted["p_solar_dir"]
+    p_bess_dis, p_bess_chg = compacted["p_bess_dis"], compacted["p_bess_chg"]
+    p_unmet, p_gen_out = compacted["p_unmet"], compacted["p_gen_out"]
+    p_grid_imp, soc_pct = compacted["p_grid_imp"], compacted["soc_pct"]
+    soc_kwh, gen_active_pct = compacted["soc_kwh"], compacted["gen_active_pct"]
+    grid_imp_hover_suffix = slice_hover_text(grid_imp_hover_suffix, keep_idx)
 
     fig = make_subplots(
         rows=2,
@@ -295,24 +306,16 @@ def create_combined_dispatch_soc_figure(
     )
 
     # 2a. Shaded Grid Excess Above Limit (default active SVG polygon fill directly under Grid Import)
-    if has_grid_excess:
-        x_poly, y_poly = build_grid_excess_above_limit_band(
-            timestamps=ts,
-            grid_import_kw=p_grid_imp_raw,
-            unmet_overload_kw=p_unmet_raw,
-            grid_limit_kw=float(cfg.grid_limit_kw),
-            gap_mask=gap_b,
+    if has_grid_excess and x_poly:
+        fig.add_trace(
+            go.Scatter(
+                x=x_poly, y=y_poly, mode="lines", name="Grid Excess (Above Limit)",
+                connectgaps=False, line=dict(color="rgba(0,0,0,0)", width=0.0),
+                fill="toself", fillcolor=_hex_to_rgba(c["grid_excess"], 0.45),
+                hoverinfo="skip",
+            ),
+            row=1, col=1,
         )
-        if x_poly:
-            fig.add_trace(
-                go.Scatter(
-                    x=x_poly, y=y_poly, mode="lines", name="Grid Excess (Above Limit)",
-                    connectgaps=False, line=dict(color="rgba(0,0,0,0)", width=0.0),
-                    fill="toself", fillcolor=_hex_to_rgba(c["grid_excess"], 0.45),
-                    hoverinfo="skip",
-                ),
-                row=1, col=1,
-            )
 
     # 2b. Grid Import
     fig.add_trace(
@@ -331,11 +334,10 @@ def create_combined_dispatch_soc_figure(
     )
 
     # 3. Solar Direct, Production & Total Potential (when enabled)
-    if cfg.enable_solar:
-        sol_phase = extract_combined_solar_phase_events(sim_res)
+    if cfg.enable_solar and sol_phase is not None:
         fig.add_trace(
             go.Scattergl(
-                x=ts, y=p_solar_dir, text=sol_phase.direct_hover_suffix, mode="lines",
+                x=ts, y=p_solar_dir, text=slice_hover_text(sol_phase.direct_hover_suffix, keep_idx), mode="lines",
                 name="Solar Direct (kW)", connectgaps=False,
                 line=dict(color=c["solar_direct"], width=1.0),
                 fill="tozeroy", fillcolor=_hex_to_rgba(c["solar_direct"], 0.25),
@@ -345,7 +347,7 @@ def create_combined_dispatch_soc_figure(
         )
         fig.add_trace(
             go.Scattergl(
-                x=ts, y=p_solar_prod, text=sol_phase.prod_hover_suffix, mode="lines",
+                x=ts, y=p_solar_prod, text=slice_hover_text(sol_phase.prod_hover_suffix, keep_idx), mode="lines",
                 name="Solar Production (kW)", connectgaps=False,
                 line=dict(color=c["solar_production"], width=1.8), visible="legendonly",
                 hovertemplate="Solar Production (AC, w/ Inverter Limit): <b>%{y:,.1f} kW</b>%{text}<extra></extra>",
@@ -354,7 +356,7 @@ def create_combined_dispatch_soc_figure(
         )
         fig.add_trace(
             go.Scattergl(
-                x=ts, y=p_solar_pot, text=sol_phase.pot_hover_suffix, mode="lines",
+                x=ts, y=p_solar_pot, text=slice_hover_text(sol_phase.pot_hover_suffix, keep_idx), mode="lines",
                 name="Solar Total Potential (kW)", connectgaps=False,
                 line=dict(color=c["solar_potential"], width=1.5, dash="dash"), visible="legendonly",
                 hovertemplate="Solar Total Potential (Unclipped): <b>%{y:,.1f} kW</b>%{text}<extra></extra>",
@@ -365,13 +367,12 @@ def create_combined_dispatch_soc_figure(
             fig.add_trace(lbl_tr, row=1, col=1)
 
     # 4. Battery Discharge & Recharge (when enabled)
-    if cfg.enable_battery:
-        phase_res = extract_bess_phase_events(sim_res, merge_gap_steps=merge_phase_gap_steps)
+    if cfg.enable_battery and phase_res is not None:
         fig.add_trace(
             go.Scattergl(
                 x=ts,
                 y=p_bess_dis,
-                text=phase_res.dis_hover_suffix,
+                text=slice_hover_text(phase_res.dis_hover_suffix, keep_idx),
                 mode="lines",
                 name="BESS Discharge (kW)",
                 connectgaps=False,
@@ -388,7 +389,7 @@ def create_combined_dispatch_soc_figure(
             go.Scattergl(
                 x=ts,
                 y=-p_bess_chg,
-                text=phase_res.chg_hover_suffix,
+                text=slice_hover_text(phase_res.chg_hover_suffix, keep_idx),
                 mode="lines",
                 name="BESS Charge (kW, shown negative)",
                 connectgaps=False,
@@ -425,7 +426,7 @@ def create_combined_dispatch_soc_figure(
     if exc_phase is not None:
         fig.add_trace(
             go.Scattergl(
-                x=ts, y=p_unmet, text=exc_phase.excess_hover_suffix, mode="lines",
+                x=ts, y=p_unmet, text=slice_hover_text(exc_phase.excess_hover_suffix, keep_idx), mode="lines",
                 name="Grid Excess (kW)", connectgaps=False, visible="legendonly",
                 line=dict(color=c["grid_excess"], width=1.8), fill="tozeroy",
                 fillcolor=_hex_to_rgba(c["grid_excess"], 0.45),
@@ -609,16 +610,22 @@ def create_combined_dispatch_soc_figure(
     )
 
     # Shared range selector (top axis) + slider (bottom axis) matching BESS Sandbox Standard
+    is_full_year = bool(getattr(sim_res, "is_full_year", True))
+    recorded_days = float(getattr(sim_res, "recorded_days", 365.0) or 365.0)
+    rs_buttons = [
+        dict(count=1, label="1 Day", step="day", stepmode="backward"),
+        dict(count=7, label="1 Week", step="day", stepmode="backward"),
+    ]
+    if recorded_days >= 14.0:
+        rs_buttons.append(dict(count=14, label="2 Weeks", step="day", stepmode="backward"))
+    if recorded_days >= 28.0:
+        rs_buttons.append(dict(count=1, label="1 Month", step="month", stepmode="backward"))
+    rs_buttons.append(dict(step="all", label="Full Year" if is_full_year else "Full Period"))
+
     fig.update_xaxes(
         gridcolor="rgba(148, 163, 184, 0.12)",
         rangeselector=dict(
-            buttons=[
-                dict(count=1, label="1 Day", step="day", stepmode="backward"),
-                dict(count=7, label="1 Week", step="day", stepmode="backward"),
-                dict(count=14, label="2 Weeks", step="day", stepmode="backward"),
-                dict(count=1, label="1 Month", step="month", stepmode="backward"),
-                dict(step="all", label="Full Year"),
-            ],
+            buttons=rs_buttons,
             bgcolor="rgba(30, 41, 59, 0.85)",
             activecolor="#3B82F6",
             font=dict(color="#E2E8F0"),
@@ -635,7 +642,7 @@ def create_combined_dispatch_soc_figure(
         col=1,
     )
 
-    # Determine initial focus window (centered on peak demand)
+    # Determine initial focus window (full recorded period for <= 31 days; else deepest SoC dip / peak load)
     eff_initial_range = initial_range
     if eff_initial_range is None:
         if timeframe in ("All", "Full Year"):
@@ -643,15 +650,18 @@ def create_combined_dispatch_soc_figure(
         elif timeframe in ("1M", "3M", "7D", "Peak Week"):
             days_map = {"7D": 7.0, "Peak Week": 7.0, "1M": 30.0, "3M": 90.0}
             eff_initial_range = compute_focus_range_for_timestamps(
-                timestamps=ts,
-                load_kw=p_load,
-                days=days_map.get(timeframe, 7.0),
+                timestamps=ts, load_kw=p_load, days=days_map.get(timeframe, 7.0),
+                soc_pct=soc_pct, enable_battery=cfg.enable_battery, max_soc_pct=cfg.max_soc_pct,
             )
         else:
-            eff_initial_range = compute_focus_range_for_timestamps(
-                timestamps=ts,
-                load_kw=p_load,
-                days=7.0,
+            span_days = (pd.Timestamp(ts[-1]) - pd.Timestamp(ts[0])).total_seconds() / 86400.0 if len(ts) > 1 else 0.0
+            eff_initial_range = (
+                None
+                if span_days <= 31.0
+                else compute_focus_range_for_timestamps(
+                    timestamps=ts, load_kw=p_load, days=7.0,
+                    soc_pct=soc_pct, enable_battery=cfg.enable_battery, max_soc_pct=cfg.max_soc_pct,
+                )
             )
 
     if eff_initial_range:

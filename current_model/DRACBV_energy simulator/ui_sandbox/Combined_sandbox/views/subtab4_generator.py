@@ -13,6 +13,7 @@ from .state_and_helpers import (
     FUEL_SPECS,
     compute_dual_generator_sizing,
     _load_fingerprint,
+    _extract_active_simulation_arrays,
     _rules_tuple,
     _activate_module_callback,
     _apply_gen_quick_size,
@@ -202,12 +203,13 @@ def render_subtab4_generator(load_series: LoadSeries2025) -> None:
         st.session_state.get("comb_gen_sizing_fp") != gen_sizing_fp
         or "comb_cached_dual_gen" not in st.session_state
     ):
+        g_ts, g_load, g_gap, _, _ = _extract_active_simulation_arrays(load_series)
         st.session_state["comb_cached_dual_gen"] = compute_dual_generator_sizing(
-            load_kw=load_series.power_kw,
-            timestamps=load_series.timestamps,
+            load_kw=g_load,
+            timestamps=g_ts,
             system_cfg=cur_sys,
             rules_cfg=cur_rules,
-            is_gap=getattr(load_series, "is_gap", None),
+            is_gap=g_gap,
         )
         st.session_state["comb_gen_sizing_fp"] = gen_sizing_fp
 

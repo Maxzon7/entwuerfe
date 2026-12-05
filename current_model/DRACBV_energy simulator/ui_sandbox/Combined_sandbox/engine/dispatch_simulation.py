@@ -16,6 +16,7 @@ except ImportError:
 
 from .models_and_presets import (
     _opt_njit,
+    FULL_YEAR_MIN_DAYS,
     FUEL_SPECS,
     resolve_generator_fuel_curve,
     CombinedSystemConfig,
@@ -25,6 +26,7 @@ from .models_and_presets import (
 )
 from .solar_and_sizing import (
     get_unit_solar_generation_profile,
+    slice_unit_solar_to_timestamps,
     derive_solar_sizing_and_formula,
 )
 from .utilization_and_tables import (
@@ -572,9 +574,9 @@ def _calibrate_coupled_bess_capacity_kwh(
         )
         return float(np.max(out["unmet_overload_kw"])) <= 0.05
 
-    lo = 1.0
+    lo = 0.1
     if _is_zero_overload(lo):
-        return 1.0, True
+        return 0.1, True
 
     max_cap_bound = max(500_000.0, float(hi_hint_kwh) * 16.0)
     hi = max(10.0, float(hi_hint_kwh))
@@ -585,8 +587,8 @@ def _calibrate_coupled_bess_capacity_kwh(
         hi *= 2.0
 
     best_kwh = hi
-    for _ in range(16):
-        if (hi - lo) < 1.0:
+    for _ in range(24):
+        if (hi - lo) < 0.05:
             break
         mid = 0.5 * (lo + hi)
         if _is_zero_overload(mid):
@@ -595,7 +597,7 @@ def _calibrate_coupled_bess_capacity_kwh(
         else:
             lo = mid
 
-    return float(math.ceil(best_kwh)), True
+    return round(math.ceil(best_kwh * 10.0 - 1e-9) / 10.0, 1), True
 def simulate_combined_system_dispatch(
     load_kw: np.ndarray,
     timestamps: pd.DatetimeIndex,
@@ -626,6 +628,26 @@ def simulate_combined_system_dispatch(
         else 0.0
     )
 
+    # 0. Period coverage metrics (counted on actual non-gap intervals)
+    if n_steps > 0 and isinstance(timestamps, pd.DatetimeIndex) and len(timestamps) == n_steps:
+        valid_steps = int(np.sum(~gap_mask))
+        eff_steps = valid_steps if valid_steps > 0 else n_steps
+        recorded_days = round(min(365.0, max(dt / 24.0, (eff_steps * dt) / 24.0)), 2)
+        valid_ts = timestamps[~gap_mask] if valid_steps > 0 else timestamps
+        active_months = sorted({int(m) for m in valid_ts.month.unique()})
+    else:
+        valid_steps = int(np.sum(~gap_mask)) if n_steps > 0 else 0
+        eff_steps = valid_steps if valid_steps > 0 else n_steps
+        recorded_days = round(min(365.0, max(dt / 24.0, (eff_steps * dt) / 24.0)), 2) if n_steps > 0 else 365.0
+        active_months = list(range(1, 13))
+    is_full_year = bool(recorded_days >= FULL_YEAR_MIN_DAYS)
+    mo_cnt = len(active_months)
+    period_label = (
+        "Full Year (365 days)"
+        if is_full_year
+        else f"{recorded_days:.0f} days ({mo_cnt} mo{'s' if mo_cnt != 1 else ''})"
+    )
+
     # 1. Solar Profile & Derivation
     azim = 180.0 if system_cfg.latitude >= 0.0 else 0.0
     w_mode = str(getattr(system_cfg, "solar_weather_mode", "single_year") or "single_year")
@@ -639,13 +661,12 @@ def simulate_combined_system_dispatch(
         weather_mode=w_mode,
         selected_year=w_year,
     )
-    if len(unit_solar_kw) != n_steps:
-        reps = int(math.ceil(n_steps / max(1, len(unit_solar_kw))))
-        unit_solar_kw = np.tile(unit_solar_kw, reps)[:n_steps]
+    unit_solar_kw = slice_unit_solar_to_timestamps(unit_solar_kw, timestamps, n_steps)
+    eff_spec_yield = max(1.0, float(np.sum(unit_solar_kw) * dt)) if (not is_full_year and n_steps > 0) else spec_yield
 
     solar_derivation = derive_solar_sizing_and_formula(
         annual_consumption_kwh=annual_consumption_kwh,
-        specific_yield_kwh_per_kwp=spec_yield,
+        specific_yield_kwh_per_kwp=eff_spec_yield,
         sizing_method=system_cfg.solar_sizing_method,
         direct_kwp=system_cfg.solar_kwp,
         target_share_pct=system_cfg.target_consumption_share_pct,
@@ -669,9 +690,7 @@ def simulate_combined_system_dispatch(
             weather_mode=w_mode,
             selected_year=w_year,
         )
-        if len(unit_potential_kw) != n_steps:
-            reps_pot = int(math.ceil(n_steps / max(1, len(unit_potential_kw))))
-            unit_potential_kw = np.tile(unit_potential_kw, reps_pot)[:n_steps]
+        unit_potential_kw = slice_unit_solar_to_timestamps(unit_potential_kw, timestamps, n_steps)
         solar_potential_kw = unit_potential_kw * solar_derivation.installed_kwp * eff_scale
         if solar_derivation.inverter_ac_kw > 0.0:
             solar_gen_kw = np.minimum(solar_potential_kw, solar_derivation.inverter_ac_kw)
@@ -750,7 +769,10 @@ def simulate_combined_system_dispatch(
     bess_losses_kwh = max(
         0.0, (bess_chg_solar_kwh + bess_chg_grid_kwh + bess_chg_gen_kwh) - bess_dis_total_kwh
     )
-    bess_cycles = (bess_dis_total_kwh / bess_cap_kwh) if bess_cap_kwh > 0.0 else 0.0
+    min_soc_e = float(np.clip(system_cfg.min_soc_pct, 0.0, 50.0))
+    max_soc_e = float(np.clip(system_cfg.max_soc_pct, min_soc_e + 5.0, 100.0))
+    bess_usable_kwh = bess_cap_kwh * ((max_soc_e - min_soc_e) / 100.0)
+    bess_cycles = (bess_dis_total_kwh / bess_usable_kwh) if bess_usable_kwh > 0.0 else 0.0
 
     gen_total_gen_kwh = float(np.sum(gen_output_kw) * dt)
     gen_to_load_kwh = float(np.sum(gen_to_load_kw) * dt)
@@ -824,6 +846,9 @@ def simulate_combined_system_dispatch(
         generator_starts_count=gen_starts,
         generator_fuel_total=round(gen_fuel_total, 1),
         generator_fuel_unit=fuel_unit,
+        recorded_days=recorded_days,
+        is_full_year=is_full_year,
+        period_label=period_label,
     )
 
     summary_df = build_component_summary_table(
@@ -877,6 +902,9 @@ def simulate_combined_system_dispatch(
         unmet_overload_kw=unmet_overload_kw,
         is_gap=gap_mask,
         solar_potential_kw=solar_potential_kw,
+        recorded_days=recorded_days,
+        is_full_year=is_full_year,
+        active_months=active_months,
         summary_table_df=summary_df,
         monthly_balance_df=monthly_df,
     )

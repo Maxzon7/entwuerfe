@@ -70,6 +70,16 @@ except ImportError:
             from current_model.ui.tab1_consumption.csv_inspector.forms import render_csv_uploader_section
 
 
+def compute_one_year_trim_dates(
+    min_date: datetime.date,
+    max_date: datetime.date,
+) -> Tuple[datetime.date, datetime.date]:
+    """Returns an exact 365-day `(start_date, end_date)` window anchored at the dataset end date."""
+    if max_date < min_date:
+        return min_date, min_date
+    return max(min_date, max_date - datetime.timedelta(days=364)), max_date
+
+
 def _get_parsed_raw_csv_cached(
     key_prefix: str,
     file_name: str,
@@ -333,6 +343,10 @@ def render_csv_inspector(key_prefix: str = "csv_inspector") -> None:
 
     needs_app_rerun = False
     for file_name, raw_csv_text in files_to_process:
+        pending_dates = st.session_state.pop(f"{key_prefix}_pending_dates_{file_name}", None)
+        if isinstance(pending_dates, dict):
+            for dk, dv in pending_dates.items():
+                st.session_state[dk] = dv
         st.caption(f"Active Dataset: **{file_name}**")
 
         _render_csv_header_preview_fragment(
@@ -385,8 +399,12 @@ def render_csv_inspector(key_prefix: str = "csv_inspector") -> None:
                 pass
 
         if initial_min_date is None:
-            initial_min_date = datetime.date(2020, 1, 1)
-            initial_max_date = datetime.date.today()
+            initial_min_date = datetime.date(2025, 1, 1)
+            default_span_sec = max(0, (len(df_raw) - 1) * 900)
+            initial_max_date = (
+                datetime.datetime.combine(initial_min_date, datetime.time(0, 0))
+                + datetime.timedelta(seconds=default_span_sec)
+            ).date()
 
 
         with st.form(key=f"{key_prefix}_form_{file_name}"):
@@ -463,8 +481,8 @@ def render_csv_inspector(key_prefix: str = "csv_inspector") -> None:
             submit_calc = st.form_submit_button("Calculate Load Profile & Metrics", icon=":material/calculate:", type="primary", use_container_width=True)
 
         if submit_calc or calc_cache_key not in st.session_state:
-            if not selected_time_cols or not selected_power_cols:
-                st.warning("Please select at least one timestamp column and one power column.")
+            if not selected_power_cols:
+                st.warning("Please select at least one power column.")
                 continue
 
             if start_date and end_date and start_date > end_date:
@@ -472,24 +490,52 @@ def render_csv_inspector(key_prefix: str = "csv_inspector") -> None:
                 continue
 
             try:
-                df_full = process_load_profile_data(
-                    df_raw=df_raw,
-                    selected_time_cols=selected_time_cols,
-                    selected_power_cols=selected_power_cols,
-                    selected_unit=selected_unit,
-                    max_rows=len(df_raw),
-                    dayfirst=dayfirst_choice
-                )
-                st.session_state[raw_cache_key] = df_full
-
-                min_full = df_full["timestamp"].min().date()
-                max_full = df_full["timestamp"].max().date()
-
-                # Apply date filter
-                if start_date and end_date:
-                    mask = (df_full["timestamp"].dt.date >= start_date) & (df_full["timestamp"].dt.date <= end_date)
-                    df_clean = df_full.loc[mask].reset_index(drop=True)
+                has_explicit_time = bool(selected_time_cols)
+                if has_explicit_time:
+                    df_full = process_load_profile_data(
+                        df_raw=df_raw,
+                        selected_time_cols=selected_time_cols,
+                        selected_power_cols=selected_power_cols,
+                        selected_unit=selected_unit,
+                        max_rows=len(df_raw),
+                        dayfirst=dayfirst_choice
+                    )
+                    st.session_state[raw_cache_key] = df_full
+                    min_full = df_full["timestamp"].min().date()
+                    max_full = df_full["timestamp"].max().date()
+                    if start_date and end_date:
+                        mask = (df_full["timestamp"].dt.date >= start_date) & (df_full["timestamp"].dt.date <= end_date)
+                        df_clean = df_full.loc[mask].reset_index(drop=True)
+                    else:
+                        df_clean = df_full
                 else:
+                    df_synth = df_raw.copy()
+                    eff_start = start_date or datetime.date(2025, 1, 1)
+                    n_rows_s = len(df_synth)
+                    default_end = (
+                        datetime.datetime.combine(eff_start, datetime.time(0, 0))
+                        + datetime.timedelta(seconds=max(0, n_rows_s - 1) * 900)
+                    ).date()
+                    if end_date and end_date != default_end and n_rows_s > 1:
+                        ts_synth = pd.date_range(
+                            start=pd.Timestamp(eff_start),
+                            end=pd.Timestamp(datetime.datetime.combine(end_date, datetime.time(23, 45))),
+                            periods=n_rows_s,
+                        )
+                    else:
+                        ts_synth = pd.date_range(start=pd.Timestamp(eff_start), periods=n_rows_s, freq="15min")
+                    df_synth["_synth_timestamp"] = ts_synth
+                    df_full = process_load_profile_data(
+                        df_raw=df_synth,
+                        selected_time_cols=["_synth_timestamp"],
+                        selected_power_cols=selected_power_cols,
+                        selected_unit=selected_unit,
+                        max_rows=n_rows_s,
+                        dayfirst=False,
+                    )
+                    st.session_state[raw_cache_key] = df_full
+                    min_full = df_full["timestamp"].min().date()
+                    max_full = df_full["timestamp"].max().date()
                     df_clean = df_full
 
                 if df_clean.empty:
@@ -531,7 +577,13 @@ def render_csv_inspector(key_prefix: str = "csv_inspector") -> None:
                                 from ui_sandbox.status_quo_2025.consumption_pipeline import normalize_load_profile_2025
                     p_col = "Total_Demand_kW" if "Total_Demand_kW" in df_clean.columns else (selected_power_cols[0] if selected_power_cols else df_clean.columns[1])
                     t_col = "timestamp" if "timestamp" in df_clean.columns else None
-                    load_2025, _ = normalize_load_profile_2025(raw_df=df_clean, power_col=p_col, time_col=t_col)
+                    load_2025, _ = normalize_load_profile_2025(
+                        raw_df=df_clean,
+                        power_col=p_col,
+                        time_col=t_col if has_explicit_time else None,
+                        override_start_date=start_date,
+                        override_end_date=end_date,
+                    )
                     st.session_state["active_load_series_2025"] = load_2025
                     st.session_state["comb_active_load_series"] = load_2025
                     new_fp = (
@@ -626,13 +678,29 @@ def render_csv_inspector(key_prefix: str = "csv_inspector") -> None:
                 actual_cal_span = int(cal_days)
 
             if actual_cal_span > 366:
-                st.info(
-                    f":material/history: **Multi-Year Timeseries Detected ({actual_cal_span} calendar days):** "
-                    f"Full period is utilized for high-resolution historical baseline evaluation. "
-                    f"For subsequent multi-year project horizons and life-cycle simulations, annualized base metrics "
-                    f"and rolling sequence wrapping will project forward while preserving authentic load dynamics.",
-                    icon=":material/info:"
-                )
+                c_my_info, c_my_btn = st.columns([3.0, 1.3])
+                with c_my_info:
+                    st.info(
+                        f":material/history: **Multi-Year Timeseries Detected ({actual_cal_span} calendar days):** "
+                        f"You can evaluate the full span or trim cleanly to a single 365-day year for standard 15-year financial modeling.",
+                        icon=":material/info:"
+                    )
+                with c_my_btn:
+                    st.write("")
+                    if min_full and max_full and st.button(
+                        "Switch to 1 Full Year (365 Days)",
+                        icon=":material/event_repeat:",
+                        type="primary",
+                        use_container_width=True,
+                        key=f"{key_prefix}_trim_1y_btn_{file_name}",
+                    ):
+                        trim_s, trim_e = compute_one_year_trim_dates(min_full, max_full)
+                        st.session_state[f"{key_prefix}_pending_dates_{file_name}"] = {
+                            f"{key_prefix}_start_date_{file_name}": trim_s,
+                            f"{key_prefix}_end_date_{file_name}": trim_e,
+                        }
+                        st.session_state.pop(calc_cache_key, None)
+                        st.rerun()
 
             # 2. Data Discontinuity / Gap Detection Warning (Cached)
             detected_gaps = cached.get("detected_gaps")
@@ -693,14 +761,19 @@ def _render_restored_inspection_controls_fragment(
     plot_pwr_cols = other_cols if other_cols else [total_col]
 
     st.subheader("3. Load Profile Chart")
-    fig = create_csv_inspector_figure(
-        df_clean=df_clean,
-        file_name=file_name,
-        selected_power_cols=plot_pwr_cols,
-        total_col=total_col,
-        peak_kw=kpis.peak_kw,
-        grid_limit_kw=grid_limit_kw,
-    )
+    fig_sig = (file_name, len(df_clean), tuple(df_clean.columns), grid_limit_kw)
+    restored_fig_cache = st.session_state.get("comb_tab1_restored_fig_cache")
+    if isinstance(restored_fig_cache, tuple) and len(restored_fig_cache) == 2 and restored_fig_cache[0] == fig_sig:
+        fig = restored_fig_cache[1]
+    else:
+        fig = create_csv_inspector_figure(
+            df_clean=df_clean,
+            file_name=file_name,
+            selected_power_cols=plot_pwr_cols,
+            total_col=total_col,
+            peak_kw=kpis.peak_kw,
+            grid_limit_kw=grid_limit_kw,
+        )
     st.plotly_chart(
         fig,
         use_container_width=True,

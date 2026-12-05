@@ -18,7 +18,8 @@ except ImportError:
         return func
 
 
-ENGINE_VERSION = "13.7"
+ENGINE_VERSION = "13.9"
+FULL_YEAR_MIN_DAYS: float = 350.0
 
 MONTH_NAMES_SHORT = [
     "Jan", "Feb", "Mar", "Apr", "May", "Jun",
@@ -165,8 +166,8 @@ class CombinedSystemConfig:
     battery_capacity_kwh: float = 300.0
     battery_power_kw: float = 150.0
     min_soc_pct: float = 10.0
-    max_soc_pct: float = 90.0
-    round_trip_efficiency_pct: float = 88.0
+    max_soc_pct: float = 95.0
+    round_trip_efficiency_pct: float = 90.0
 
     # Sub-Tab 4: Generator
     enable_generator: bool = True
@@ -291,6 +292,7 @@ class CombinedFinancialConfig:
     om_inflation_pct_pa: float = 2.0
     solar_export_feed_in_eur_kwh: float = 0.05
     system_degradation_pct_pa: float = 0.4
+    allow_partial_year_15y_extrapolation: bool = False
 
     @property
     def effective_solar_capex_eur_kwp(self) -> float:
@@ -476,6 +478,14 @@ class CombinedFinancialKPIs:
     generator_opex_pricing_mode: str = "Runtime & Fuel"
     generator_implied_eur_kw: float = 0.0
 
+    # Period Coverage & 350-Day Extrapolation Metadata
+    recorded_days: float = 365.0
+    is_full_year: bool = True
+    projection_15y_available: bool = True
+    is_extrapolated_15y: bool = False
+    extrapolation_factor: float = 1.0
+    billed_months_count: int = 12
+
 
 @dataclass
 class SolarDerivationInfo:
@@ -550,6 +560,11 @@ class CombinedTechnicalKPIs:
     generator_fuel_total: float = 0.0
     generator_fuel_unit: str = "L"
 
+    # Period Coverage Metadata
+    recorded_days: float = 365.0
+    is_full_year: bool = True
+    period_label: str = "Full Year (365 days)"
+
 
 @dataclass
 class CombinedSimulationResult:
@@ -581,6 +596,9 @@ class CombinedSimulationResult:
     unmet_overload_kw: np.ndarray
     is_gap: np.ndarray = field(default_factory=lambda: np.zeros(35040, dtype=bool))
     solar_potential_kw: Optional[np.ndarray] = None
+    recorded_days: float = 365.0
+    is_full_year: bool = True
+    active_months: List[int] = field(default_factory=lambda: list(range(1, 13)))
 
     # Tables
     summary_table_df: pd.DataFrame = field(default_factory=pd.DataFrame)
@@ -666,6 +684,12 @@ class DualBatterySizingResult:
     controlling_driver_standalone: str
     controlling_driver_coupled: str
     bottleneck_table_df: pd.DataFrame = field(default_factory=pd.DataFrame)
+    standalone_required_recharge_kwh: float = 0.0
+    coupled_required_recharge_kwh: float = 0.0
+    standalone_single_event_net_kwh: float = 0.0
+    coupled_single_event_net_kwh: float = 0.0
+    standalone_preliminary_kwh: float = 0.0
+    coupled_preliminary_kwh: float = 0.0
 
 
 @dataclass

@@ -18,16 +18,11 @@ except ImportError:
     from core.solar_engine import simulate_solar_pv_generation
     from core.bess_engine import analyze_grid_violations
 
+from .grid_excess_phase_events import compute_preliminary_single_phase_sizing
 from .models_and_presets import (
-    _opt_njit,
-    FUEL_SPECS,
-    resolve_generator_fuel_curve,
-    CombinedSystemConfig,
-    InteractionRulesConfig,
-    SolarDerivationInfo,
-    QuickSizingResult,
-    DualBatterySizingResult,
-    DualGeneratorSizingResult,
+    _opt_njit, FULL_YEAR_MIN_DAYS, FUEL_SPECS, resolve_generator_fuel_curve,
+    CombinedSystemConfig, InteractionRulesConfig, SolarDerivationInfo,
+    QuickSizingResult, DualBatterySizingResult, DualGeneratorSizingResult,
 )
 
 # ======================================================================================
@@ -105,6 +100,23 @@ def get_unit_solar_generation_profile(
 
     _UNIT_SOLAR_CACHE[key] = (unit_profile, round(spec_yield, 1), source_label)
     return _UNIT_SOLAR_CACHE[key]
+
+
+def slice_unit_solar_to_timestamps(
+    unit_profile: np.ndarray, timestamps: Optional[pd.DatetimeIndex], n_steps: int
+) -> np.ndarray:
+    """Aligns a 35,040-step annual unit solar profile to exact calendar intervals for sub-year datasets."""
+    if n_steps <= 0:
+        return np.zeros(0, dtype=float)
+    if timestamps is not None and len(timestamps) == n_steps and len(unit_profile) == 35040:
+        if n_steps == 35040 and int(timestamps[0].month) == 1 and int(timestamps[0].day) == 1:
+            return unit_profile
+        doy = np.minimum(365, timestamps.dayofyear.to_numpy(dtype=np.intp))
+        slot = (doy - 1) * 96 + timestamps.hour.to_numpy(dtype=np.intp) * 4 + (timestamps.minute.to_numpy(dtype=np.intp) // 15)
+        return unit_profile[np.clip(slot, 0, 35039)]
+    if len(unit_profile) != n_steps:
+        return np.tile(unit_profile, int(math.ceil(n_steps / max(1, len(unit_profile)))))[:n_steps]
+    return unit_profile
 
 
 def derive_solar_sizing_and_formula(
@@ -487,6 +499,7 @@ def compute_dual_battery_sizing(
     step_hours: float = 0.25,
     is_gap: Optional[np.ndarray] = None,
     include_generator_in_coupled: bool = False,
+    timestamps: Optional[pd.DatetimeIndex] = None,
 ) -> DualBatterySizingResult:
     """
     Computes both Mode A (Standalone: Battery only) and Mode B (Coupled: With active Solar,
@@ -509,49 +522,35 @@ def compute_dual_battery_sizing(
 
     # 1. Mode A: Standalone (Battery only, full DoD window, grid headroom recharge allowed)
     (
-        sa_peak_kw, sa_single_kwh, sa_cluster_kwh,
-        sa_rech_kw, sa_rech_kwh, sa_driver,
-        sa_usable_kwh, sa_cluster_duration_hrs, sa_req_rech_kwh,
+        sa_peak_kw, sa_single_kwh, sa_cluster_kwh, sa_rech_kw, sa_rech_kwh,
+        sa_driver, sa_usable_kwh, sa_cluster_duration_hrs, sa_req_rech_kwh,
     ) = _evaluate_bess_criteria_for_profile(
-        net_load_kw=p_load,
-        grid_limit_kw=grid_limit,
-        min_soc_pct=min_soc,
-        max_soc_pct=max_soc,
-        round_trip_efficiency_pct=rte,
-        usable_dod_frac=full_dod,
-        extra_recharge_kw=None,
-        allow_grid_recharge=True,
-        step_hours=dt,
-        is_gap=is_gap,
+        p_load, grid_limit, min_soc, max_soc, rte, full_dod,
+        extra_recharge_kw=None, allow_grid_recharge=True, step_hours=dt, is_gap=is_gap,
     )
     sa_100_kw = round(math.ceil(sa_peak_kw * 10.0) / 10.0, 1) if sa_peak_kw > 0.05 else 0.0
     sa_100_kwh = round(math.ceil(sa_cluster_kwh * 10.0 - 1e-9) / 10.0, 1) if sa_cluster_kwh > 0.0 else 0.0
+    sa_prelim_kwh, sa_single_net_kwh = compute_preliminary_single_phase_sizing(
+        p_load, grid_limit, rte, full_dod, dt, is_gap
+    )
 
     # 2. Mode B: Coupled (With active Solar, active Generator, and Rules 1-3)
     if system_cfg.enable_solar and n_steps > 0:
         azim = 180.0 if system_cfg.latitude >= 0.0 else 0.0
         unit_solar_kw, spec_yield, _ = get_unit_solar_generation_profile(
-            latitude=system_cfg.latitude,
-            longitude=system_cfg.longitude,
-            tilt_deg=system_cfg.tilt_deg,
-            azimuth_deg=azim,
-            dc_ac_ratio=system_cfg.dc_ac_ratio,
+            latitude=system_cfg.latitude, longitude=system_cfg.longitude,
+            tilt_deg=system_cfg.tilt_deg, azimuth_deg=azim, dc_ac_ratio=system_cfg.dc_ac_ratio,
             weather_mode=str(getattr(system_cfg, "solar_weather_mode", "single_year") or "single_year"),
             selected_year=int(getattr(system_cfg, "solar_weather_year", 2025) or 2025),
         )
-        if len(unit_solar_kw) != n_steps:
-            reps = int(math.ceil(n_steps / max(1, len(unit_solar_kw))))
-            unit_solar_kw = np.tile(unit_solar_kw, reps)[:n_steps]
+        unit_solar_kw = slice_unit_solar_to_timestamps(unit_solar_kw, timestamps, n_steps)
+        eff_spec_yield = max(1.0, float(np.sum(unit_solar_kw) * dt)) if n_steps < 35040 else spec_yield
         ann_kwh = float(np.sum(p_load) * dt)
         deriv = derive_solar_sizing_and_formula(
-            annual_consumption_kwh=ann_kwh,
-            specific_yield_kwh_per_kwp=spec_yield,
-            sizing_method=system_cfg.solar_sizing_method,
-            direct_kwp=system_cfg.solar_kwp,
-            target_share_pct=system_cfg.target_consumption_share_pct,
-            panel_wp=system_cfg.panel_wp,
-            dc_ac_ratio=system_cfg.dc_ac_ratio,
-            enable_solar=True,
+            annual_consumption_kwh=ann_kwh, specific_yield_kwh_per_kwp=eff_spec_yield,
+            sizing_method=system_cfg.solar_sizing_method, direct_kwp=system_cfg.solar_kwp,
+            target_share_pct=system_cfg.target_consumption_share_pct, panel_wp=system_cfg.panel_wp,
+            dc_ac_ratio=system_cfg.dc_ac_ratio, enable_solar=True,
             inverter_ac_limit_kw=system_cfg.inverter_ac_limit_kw,
             inverter_efficiency_pct=system_cfg.inverter_efficiency_pct,
             disable_inverter_limit=bool(getattr(system_cfg, "disable_solar_inverter_limit", False)),
@@ -614,23 +613,18 @@ def compute_dual_battery_sizing(
     extra_rech_coupled = p_surplus + gen_Excess_chg
 
     (
-        cp_peak_kw, cp_single_kwh, cp_cluster_kwh,
-        cp_rech_kw, cp_rech_kwh, cp_driver,
-        cp_usable_kwh, cp_cluster_duration_hrs, cp_req_rech_kwh,
+        cp_peak_kw, cp_single_kwh, cp_cluster_kwh, cp_rech_kw, cp_rech_kwh,
+        cp_driver, cp_usable_kwh, cp_cluster_duration_hrs, cp_req_rech_kwh,
     ) = _evaluate_bess_criteria_for_profile(
-        net_load_kw=p_for_bess,
-        grid_limit_kw=grid_limit,
-        min_soc_pct=min_soc,
-        max_soc_pct=max_soc,
-        round_trip_efficiency_pct=rte,
-        usable_dod_frac=coupled_dod,
-        extra_recharge_kw=extra_rech_coupled,
-        allow_grid_recharge=allow_grid_rech_coupled,
-        step_hours=dt,
-        is_gap=is_gap,
+        p_for_bess, grid_limit, min_soc, max_soc, rte, coupled_dod,
+        extra_recharge_kw=extra_rech_coupled, allow_grid_recharge=allow_grid_rech_coupled,
+        step_hours=dt, is_gap=is_gap,
     )
     cp_100_kw = round(math.ceil(cp_peak_kw * 10.0) / 10.0, 1) if cp_peak_kw > 0.05 else 0.0
     cp_100_kwh = round(math.ceil(cp_cluster_kwh * 10.0 - 1e-9) / 10.0, 1) if cp_cluster_kwh > 0.0 else 0.0
+    cp_prelim_kwh, cp_single_net_kwh = compute_preliminary_single_phase_sizing(
+        p_for_bess, grid_limit, rte, full_dod, dt, is_gap
+    )
 
     if cp_100_kw > 0.05 and n_steps > 0:
         gap_b = (
@@ -721,6 +715,10 @@ def compute_dual_battery_sizing(
         bottleneck_table_df=bottleneck_df,
         standalone_required_recharge_kwh=sa_req_rech_kwh,
         coupled_required_recharge_kwh=cp_req_rech_kwh,
+        standalone_single_event_net_kwh=sa_single_net_kwh,
+        coupled_single_event_net_kwh=cp_single_net_kwh,
+        standalone_preliminary_kwh=sa_prelim_kwh,
+        coupled_preliminary_kwh=cp_prelim_kwh,
     )
 
 

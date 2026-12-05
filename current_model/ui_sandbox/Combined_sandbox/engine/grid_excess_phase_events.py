@@ -11,7 +11,8 @@ Provides:
 """
 
 from dataclasses import dataclass, field
-from typing import Any, Dict, List
+import math
+from typing import Any, Dict, List, Optional, Tuple
 
 import numpy as np
 import pandas as pd
@@ -206,3 +207,46 @@ def summarize_grid_excess_window_energy(
         "excess_hours": float(np.sum(p_exc > 0.05) * dt),
         "hours_covered": float(np.sum(win_mask) * dt),
     }
+
+
+def compute_preliminary_single_phase_sizing(
+    net_load_kw: np.ndarray,
+    grid_limit_kw: float,
+    round_trip_efficiency_pct: float,
+    usable_dod_frac: float,
+    step_hours: float = 0.25,
+    is_gap: Optional[np.ndarray] = None,
+) -> Tuple[float, float]:
+    """
+    Computes the Preliminary single-phase control sizing from the single largest
+    continuous Grid Excess phase above Grid Limit:
+      Returns `(preliminary_gross_kwh, single_event_net_kwh)` where:
+        - `preliminary_gross_kwh` is the minimum nameplate capacity (ceiled to 0.1 kWh)
+          required to deliver `single_event_net_kwh` under the configured full SoC
+          window (`usable_dod_frac`) and discharge efficiency (`sqrt(RTE)`).
+        - `single_event_net_kwh` is the raw net energy (kWh) of that single phase
+          under an ideal 100% battery.
+    """
+    p = np.maximum(0.0, np.nan_to_num(np.asarray(net_load_kw, dtype=float), nan=0.0))
+    n = len(p)
+    if n == 0:
+        return 0.0, 0.0
+    if is_gap is not None and len(is_gap) == n:
+        p = np.where(np.asarray(is_gap, dtype=bool), 0.0, p)
+
+    over = np.maximum(0.0, p - float(grid_limit_kw))
+    runs = _find_true_runs(over > 0.0)
+    if not runs:
+        return 0.0, 0.0
+
+    dt = float(step_hours)
+    single_net_kwh = max(float(np.sum(over[s:e]) * dt) for s, e in runs)
+    if single_net_kwh <= 0.0:
+        return 0.0, 0.0
+
+    rte = float(np.clip(round_trip_efficiency_pct, 50.0, 100.0)) / 100.0
+    eta_dis = math.sqrt(rte)
+    dod = max(0.05, float(usable_dod_frac))
+    gross_raw = single_net_kwh / (eta_dis * dod)
+    prelim_gross_kwh = round(math.ceil(gross_raw * 10.0 - 1e-9) / 10.0, 1)
+    return prelim_gross_kwh, round(single_net_kwh, 1)

@@ -22,6 +22,7 @@ from .models_and_presets import (
 )
 from .solar_and_sizing import (
     get_unit_solar_generation_profile,
+    slice_unit_solar_to_timestamps,
     derive_solar_sizing_and_formula,
 )
 
@@ -602,7 +603,8 @@ def build_component_summary_table(
             "Installed Size": (
                 f"Grid {kpis.grid_limit_kw:,.0f} kW + "
                 f"Solar {solar_derivation.installed_kwp if system_cfg.enable_solar else 0.0:,.1f} kWp + "
-                f"Battery {system_cfg.battery_capacity_kwh if system_cfg.enable_battery else 0.0:,.0f} kWh + "
+                f"Battery {system_cfg.battery_capacity_kwh if system_cfg.enable_battery else 0.0:,.0f} kWh / "
+                f"{system_cfg.battery_power_kw if system_cfg.enable_battery else 0.0:,.0f} kW + "
                 f"Generator {system_cfg.generator_rated_kw if system_cfg.enable_generator else 0.0:,.0f} kW"
             ),
             "Energy Supplied (kWh/year)": f"{kpis.annual_consumption_kwh:,.0f} kWh",
@@ -701,6 +703,7 @@ def compute_standalone_solar_production_summary(
     solar_derivation: SolarDerivationInfo,
     n_steps: int = 35040,
     step_hours: float = 0.25,
+    timestamps: Optional[pd.DatetimeIndex] = None,
 ) -> Dict[str, Any]:
     """
     Computes pure, consumption-independent Solar PV AC production (respecting the active
@@ -747,9 +750,7 @@ def compute_standalone_solar_production_summary(
         weather_mode=w_mode,
         selected_year=w_year,
     )
-    if len(unit_pot_kw) != steps:
-        reps = int(math.ceil(steps / max(1, len(unit_pot_kw))))
-        unit_pot_kw = np.tile(unit_pot_kw, reps)[:steps]
+    unit_pot_kw = slice_unit_solar_to_timestamps(unit_pot_kw, timestamps, steps)
 
     eff_scale = inv_eff_pct / 98.0
     solar_pot_kw = np.maximum(0.0, unit_pot_kw * installed_kwp * eff_scale)

@@ -88,6 +88,106 @@ def _mask_gap_for_webgl_fill(
     return out
 
 
+def trim_and_compact_gap_series(
+    ts: Any,
+    arrays_dict: Dict[str, np.ndarray],
+    gap_mask: Optional[np.ndarray],
+) -> Tuple[Any, Dict[str, np.ndarray], Optional[np.ndarray], Optional[np.ndarray]]:
+    """
+    Trims leading/trailing measurement gaps and compacts multi-step internal gaps to
+    up to 3 break indices (start anchor, interior NaN break, end anchor) so WebGL
+    fill='tozeroy' and connectgaps=False render Tab-1-style data-only timelines.
+    """
+    if gap_mask is None or len(gap_mask) == 0 or not np.any(gap_mask):
+        return ts, arrays_dict, gap_mask, None
+    gap_b = np.asarray(gap_mask, dtype=bool)
+    valid_idx = np.flatnonzero(~gap_b)
+    if valid_idx.size == 0:
+        return ts, arrays_dict, gap_b, None
+
+    s0 = int(valid_idx[0])
+    e0 = int(valid_idx[-1]) + 1
+    gap_sub = gap_b[s0:e0]
+    if not np.any(gap_sub):
+        keep_idx = np.arange(s0, e0, dtype=np.int64)
+    else:
+        chunks: List[np.ndarray] = []
+        pos = 0
+        for r_s, r_e in _find_true_runs(gap_sub):
+            if r_s > pos:
+                chunks.append(np.arange(s0 + pos, s0 + r_s, dtype=np.int64))
+            if (r_e - r_s) <= 3:
+                chunks.append(np.arange(s0 + r_s, s0 + r_e, dtype=np.int64))
+            else:
+                chunks.append(np.array([s0 + r_s, s0 + r_s + 1, s0 + r_e - 1], dtype=np.int64))
+            pos = r_e
+        if pos < len(gap_sub):
+            chunks.append(np.arange(s0 + pos, e0, dtype=np.int64))
+        keep_idx = np.concatenate(chunks) if chunks else np.arange(s0, e0, dtype=np.int64)
+
+    ts_out = ts[keep_idx]
+    out_arrays = {k: v[keep_idx] for k, v in arrays_dict.items()}
+    return ts_out, out_arrays, gap_b[keep_idx], keep_idx
+
+
+def compact_dispatch_arrays_for_chart(
+    ts: Any,
+    arrays_dict: Dict[str, np.ndarray],
+    line_keys: Tuple[str, ...],
+    webgl_fill_keys: Tuple[str, ...],
+    gap_mask: Optional[np.ndarray],
+) -> Tuple[Any, Dict[str, np.ndarray], Optional[np.ndarray], Optional[np.ndarray]]:
+    """Applies NaN/WebGL-fill gap masking and trims/compacts gaps for Tab-1-style plotting."""
+    if gap_mask is None or len(gap_mask) == 0 or not np.any(gap_mask):
+        return ts, arrays_dict, None, None
+    gap_b = np.asarray(gap_mask, dtype=bool)
+    masked: Dict[str, np.ndarray] = {}
+    for k, arr in arrays_dict.items():
+        if k in webgl_fill_keys:
+            masked[k] = _mask_gap_for_webgl_fill(arr, gap_b)
+        elif k in line_keys:
+            masked[k] = np.where(gap_b, np.nan, arr)
+        else:
+            masked[k] = arr
+    return trim_and_compact_gap_series(ts, masked, gap_b)
+
+
+def slice_hover_text(text_list: List[str], keep_idx: Optional[np.ndarray]) -> List[str]:
+    """Aligns a per-step hover-suffix string list with compacted `keep_idx`."""
+    if keep_idx is None or not text_list:
+        return text_list
+    n = len(text_list)
+    return [text_list[int(i)] if 0 <= int(i) < n else "" for i in keep_idx]
+
+
+def resolve_dispatch_focus_window(
+    timestamps: pd.DatetimeIndex,
+    load_kw: np.ndarray,
+    days: float = 7.0,
+    soc_pct: Optional[np.ndarray] = None,
+    enable_battery: bool = False,
+    max_soc_pct: float = 95.0,
+) -> Optional[List[str]]:
+    """Centers the initial focus window on the deepest SoC dip when BESS discharges, else peak load."""
+    if len(load_kw) == 0 or len(timestamps) == 0:
+        return None
+    ts = pd.to_datetime(timestamps)
+    idx: Optional[int] = None
+    if enable_battery and soc_pct is not None and len(soc_pct) == len(ts):
+        soc_arr = np.asarray(soc_pct, dtype=float)
+        fin_soc = np.isfinite(soc_arr)
+        if np.any(fin_soc) and float(np.min(soc_arr[fin_soc])) < float(max_soc_pct) - 0.5:
+            idx = int(np.argmin(np.where(fin_soc, soc_arr, np.inf)))
+    if idx is None:
+        load_arr = np.asarray(load_kw, dtype=float)
+        fin_load = np.isfinite(load_arr)
+        idx = int(np.argmax(np.where(fin_load, load_arr, -np.inf))) if np.any(fin_load) else 0
+    half = pd.Timedelta(days=days / 2.0)
+    start = max(ts[0], ts[idx] - half)
+    end = min(ts[-1], start + 2 * half)
+    return [start.isoformat(), end.isoformat()]
+
+
 def build_grid_excess_above_limit_band(
     timestamps: Any,
     grid_import_kw: np.ndarray,

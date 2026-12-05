@@ -16,6 +16,8 @@ from .state_and_helpers import (
     create_dso_isolated_breakdown_figure,
     create_supplier_isolated_breakdown_figure,
     create_tax_isolated_breakdown_figure,
+    get_or_build_figure,
+    build_financial_chart_fp,
 )
 
 
@@ -239,7 +241,14 @@ def _render_monthly_grid_bill_progression_fragment(sim_res) -> None:
 
         mc_col1, mc_col2 = st.columns([0.52, 0.48], gap="medium")
         with mc_col1:
-            fig_monthly = create_monthly_grid_bill_progression_figure(sim_res, view_mode=view_mode)
+            fig_cache = st.session_state.setdefault("comb_figure_cache", {})
+            fin_fp = build_financial_chart_fp(sim_res)
+            fig_monthly = get_or_build_figure(
+                fig_cache,
+                "fin_grid_bill_prog",
+                (fin_fp, str(view_mode)),
+                lambda: create_monthly_grid_bill_progression_figure(sim_res, view_mode=view_mode),
+            )
             st.plotly_chart(
                 fig_monthly,
                 use_container_width=True,

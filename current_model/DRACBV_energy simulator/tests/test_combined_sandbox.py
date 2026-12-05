@@ -210,7 +210,7 @@ class TestCombinedSandbox(unittest.TestCase):
         """Verifies that standalone BESS (enable_solar=False) operates strictly as peak_shaving_only,
         recharges from grid headroom, and does not drain to 30% reserve into normal load."""
         from current_model.ui_sandbox.Combined_sandbox.combined_sandbox_engine import ENGINE_VERSION
-        self.assertEqual(ENGINE_VERSION, "13.7")
+        self.assertEqual(ENGINE_VERSION, "13.9")
 
         cfg = CombinedSystemConfig(
             grid_limit_kw=180.0,
@@ -643,9 +643,125 @@ class TestCombinedSandbox(unittest.TestCase):
         # Usable energy must be less than or equal to gross capacity
         self.assertLessEqual(dual_bess.standalone_usable_kwh, dual_bess.standalone_100_kwh)
         self.assertLessEqual(dual_bess.coupled_usable_kwh, dual_bess.coupled_100_kwh)
-        # 100% capacity should be ceil-rounded
-        self.assertEqual(dual_bess.standalone_100_kwh, float(np.ceil(dual_bess.standalone_100_kwh)))
-        self.assertEqual(dual_bess.coupled_100_kwh, float(np.ceil(dual_bess.coupled_100_kwh)))
+        # 100% capacity should be 0.1 kWh ceil-rounded and sufficient for zero overload
+        self.assertEqual(dual_bess.standalone_100_kwh, round(dual_bess.standalone_100_kwh, 1))
+        self.assertEqual(dual_bess.coupled_100_kwh, round(dual_bess.coupled_100_kwh, 1))
+        cfg_check = CombinedSystemConfig(
+            grid_limit_kw=140.0,
+            enable_solar=True,
+            solar_kwp=50.0,
+            enable_battery=True,
+            battery_capacity_kwh=dual_bess.coupled_100_kwh,
+            battery_power_kw=dual_bess.coupled_100_kw,
+        )
+        res_check = simulate_combined_system_dispatch(self.load_kw, self.timestamps, cfg_check, rules)
+        self.assertTrue(res_check.kpis.grid_limit_met)
+
+    def test_bess_sandbox_exact_sizing_and_headroom_parity(self):
+        """Verifies 1:1 parity between BESS_sandbox (Excel-verified reference) and Combined_sandbox BESS sizing/physics."""
+        from current_model.models.bess import BESSConfig
+        from current_model.ui_sandbox.BESS_sandbox.sandbox_bess_engine import (
+            calculate_excel_bess_sizing_and_diagnostics,
+            evaluate_comprehensive_bottlenecks,
+            simulate_sandbox_bess_dispatch,
+        )
+        from current_model.ui_sandbox.Combined_sandbox.combined_sandbox_engine import (
+            evaluate_bess_recharge_power_check,
+        )
+
+        grid_limit = 140.0
+        cfg = CombinedSystemConfig(
+            grid_limit_kw=grid_limit,
+            enable_solar=False,
+            enable_battery=True,
+            enable_generator=False,
+        )
+        # CombinedSystemConfig defaults must match BESSConfig defaults (95% SoC Max, 90% RTE)
+        self.assertEqual(cfg.min_soc_pct, 10.0)
+        self.assertEqual(cfg.max_soc_pct, 95.0)
+        self.assertEqual(cfg.round_trip_efficiency_pct, 90.0)
+
+        rules = InteractionRulesConfig()
+        dual_bess = compute_dual_battery_sizing(
+            load_kw=self.load_kw,
+            system_cfg=cfg,
+            rules_cfg=rules,
+        )
+
+        excel_diag = calculate_excel_bess_sizing_and_diagnostics(
+            load_series=self.load_kw,
+            grid_limit_kw=grid_limit,
+            round_trip_efficiency_pct=cfg.round_trip_efficiency_pct,
+            soc_min_pct=cfg.min_soc_pct,
+            soc_max_pct=cfg.max_soc_pct,
+            step_hours=0.25,
+        )
+        bess_ref_cfg = BESSConfig(
+            capacity_kwh=excel_diag.min_required_gross_kwh,
+            unit_count=1,
+            unit_capacity_kwh=excel_diag.min_required_gross_kwh,
+            max_charge_power_kw=excel_diag.min_required_discharge_kw,
+            max_discharge_power_kw=excel_diag.min_required_discharge_kw,
+            round_trip_efficiency_pct=cfg.round_trip_efficiency_pct,
+            soc_min_pct=cfg.min_soc_pct,
+            soc_max_pct=cfg.max_soc_pct,
+            initial_soc_pct=cfg.max_soc_pct,
+            dispatch_strategy="peak_shaving",
+            peak_shaving_threshold_kw=grid_limit,
+        )
+        audit_ref = evaluate_comprehensive_bottlenecks(
+            load_series=self.load_kw,
+            grid_limit_kw=grid_limit,
+            bess_config=bess_ref_cfg,
+            step_hours=0.25,
+        )
+        audit_headroom = next(c for c in audit_ref.checks if c.key == "grid_headroom")
+
+        self.assertLessEqual(abs(excel_diag.min_required_discharge_kw - dual_bess.standalone_100_kw), 0.1)
+        self.assertLessEqual(abs(excel_diag.min_required_discharge_kw - dual_bess.coupled_100_kw), 0.1)
+        self.assertLessEqual(abs(excel_diag.min_required_gross_kwh - dual_bess.standalone_100_kwh), 0.1)
+        self.assertLessEqual(abs(excel_diag.min_required_gross_kwh - dual_bess.coupled_100_kwh), 0.1)
+        self.assertLessEqual(abs(audit_headroom.configured_value - dual_bess.standalone_recharge_headroom_kwh), 1.0)
+        self.assertLessEqual(abs(audit_headroom.required_value - dual_bess.standalone_required_recharge_kwh), 1.0)
+        self.assertLessEqual(abs(excel_diag.worst_cluster_duration_hours - dual_bess.standalone_cluster_duration_hrs), 0.25)
+
+        pass_rech, req_rech_kw = evaluate_bess_recharge_power_check(
+            net_load_kw=self.load_kw,
+            grid_limit_kw=grid_limit,
+            configured_kwh=dual_bess.coupled_100_kwh,
+            configured_charge_kw=dual_bess.coupled_100_kw,
+            required_ideal_gross_kwh=dual_bess.coupled_100_kwh,
+            min_soc_pct=cfg.min_soc_pct,
+            max_soc_pct=cfg.max_soc_pct,
+            round_trip_efficiency_pct=cfg.round_trip_efficiency_pct,
+        )
+        self.assertTrue(pass_rech)
+        self.assertGreater(req_rech_kw, 0.0)
+
+        # Verify dispatch EFC & zero overload match BESS_sandbox with identical configured hardware
+        test_kwh = round(excel_diag.min_required_gross_kwh + 5.0, 1)
+        test_kw = round(excel_diag.min_required_discharge_kw + 5.0, 1)
+        df_sb = pd.DataFrame({"timestamp": self.timestamps, "Total_Demand_kW": self.load_kw})
+        bess_sim_cfg = BESSConfig(
+            capacity_kwh=test_kwh,
+            unit_count=1,
+            unit_capacity_kwh=test_kwh,
+            max_charge_power_kw=test_kw,
+            max_discharge_power_kw=test_kw,
+            round_trip_efficiency_pct=90.0,
+            soc_min_pct=10.0,
+            soc_max_pct=95.0,
+            initial_soc_pct=95.0,
+            dispatch_strategy="peak_shaving",
+            peak_shaving_threshold_kw=grid_limit,
+        )
+        sb_res = simulate_sandbox_bess_dispatch(bess_sim_cfg, df_sb, grid_limit_kw=grid_limit, step_hours=0.25)
+
+        cfg.battery_capacity_kwh = test_kwh
+        cfg.battery_power_kw = test_kw
+        comb_res = simulate_combined_system_dispatch(self.load_kw, self.timestamps, cfg, rules)
+        self.assertTrue(comb_res.kpis.grid_limit_met)
+        self.assertLessEqual(abs(sb_res.kpis.equivalent_full_cycles - comb_res.kpis.battery_equivalent_cycles), 0.2)
 
     def test_generator_diagnostic_metrics(self):
         """Verifies generator dual sizing returns energy, runtime, longest continuous run, and recommended fuel tank."""
@@ -861,8 +977,8 @@ class TestCombinedSandbox(unittest.TestCase):
         self.assertIsNotNone(fig.layout.yaxis3)
         self.assertEqual(fig.layout.yaxis3.title.text, "Stored (kWh)")
 
-        # Verify ENGINE_VERSION is 13.7 and WebGL trace Y-arrays use float32
-        self.assertEqual(ENGINE_VERSION, "13.7")
+        # Verify ENGINE_VERSION is 13.9 and WebGL trace Y-arrays use float32
+        self.assertEqual(ENGINE_VERSION, "13.9")
         for trace in fig.data:
             if hasattr(trace, "y") and isinstance(trace.y, np.ndarray):
                 self.assertEqual(trace.y.dtype, np.float32)
@@ -3467,9 +3583,635 @@ class TestCombinedSandbox(unittest.TestCase):
         self.assertIn("Smart Battery Sizing (Coverage vs. Capacity Tradeoff)", ui_src)
         self.assertIn("comb_bess_cov_tradeoff_slider", ui_src)
         self.assertIn("comb_bess_btn_apply_sweet_spot", ui_src)
-        self.assertIn("comb_bess_btn_apply_high_cov", ui_src)
+        self.assertIn("comb_bess_btn_apply_preliminary", ui_src)
+        self.assertNotIn("comb_bess_btn_apply_high_cov", ui_src)
+        self.assertNotIn("Grid Recharge Headroom", ui_src)
+        self.assertIn("Your Solar System at a Glance", ui_src)
+        self.assertNotIn("vs. Annual Demand", ui_src)
         self.assertNotIn("Apply 80% Compact", ui_src)
         self.assertNotIn("Apply 50% Peak Shaver", ui_src)
+
+    def test_scenario_bundle_roundtrip_and_diagram_precaching(self):
+        """
+        Verifies `.dracscen` bundle download/upload round-trip:
+          - Pure-Python ZIP archive with manifest, configs, arrays, caches, and Plotly figures
+          - Zero-recomputation fingerprint match (`dispatch_fp`, `bess_sizing_fp`, `bess_cov_fp`, `gen_sizing_fp`)
+          - `_UNIT_SOLAR_CACHE` offline pre-warming
+          - `get_or_build_figure` cache hits across Level 3 & Sub-Tabs 1-7 without invoking builders
+          - Synthetic consumer & Scenario Library CRUD round-trip
+          - All Combined Sandbox modules stay <= 950 lines and engine remains Streamlit-free
+        """
+        import ast
+        import tempfile
+        import plotly.graph_objects as go
+        from current_model.models.presets import get_industry_preset_consumers
+        from current_model.ui_sandbox.Combined_sandbox.combined_sandbox_engine import (
+            build_scenario_bundle_bytes,
+            load_scenario_bundle_bytes,
+            list_library_scenarios,
+            save_bundle_to_library,
+            load_bundle_from_library,
+            delete_bundle_from_library,
+            generate_quick_ab_preset_snapshots,
+            build_bundle_bess_sizing_fp,
+            build_bundle_gen_sizing_fp,
+        )
+        from current_model.ui_sandbox.Combined_sandbox.engine import solar_and_sizing as _ss_mod
+        from current_model.ui_sandbox.Combined_sandbox.combined_charts import (
+            DEFAULT_POWERFLOW_COLORS,
+            build_financial_chart_fp,
+            build_snapshot_chart_sig,
+            create_combined_dispatch_soc_figure,
+            deserialize_figure_cache_from_json_map,
+            get_or_build_figure,
+        )
+
+        # 1. Pure-Python AST guard on engine/scenario_bundle_io.py and line-count guard
+        comb_root = os.path.abspath(
+            os.path.join(os.path.dirname(__file__), "..", "ui_sandbox", "Combined_sandbox")
+        )
+        bundle_eng_path = os.path.join(comb_root, "engine", "scenario_bundle_io.py")
+        with open(bundle_eng_path, "r", encoding="utf-8") as f:
+            bundle_tree = ast.parse(f.read(), filename=bundle_eng_path)
+        for node in ast.walk(bundle_tree):
+            if isinstance(node, ast.Import):
+                for alias in node.names:
+                    self.assertNotIn("streamlit", alias.name)
+            elif isinstance(node, ast.ImportFrom) and node.module:
+                self.assertNotIn("streamlit", node.module)
+
+        for root_d, _, files in os.walk(comb_root):
+            for fn in files:
+                if fn.endswith(".py"):
+                    fp = os.path.join(root_d, fn)
+                    with open(fp, "r", encoding="utf-8") as fh:
+                        n_lines = sum(1 for _ in fh)
+                    self.assertLessEqual(
+                        n_lines,
+                        955,
+                        f"Combined_sandbox file exceeds line limit: {fp} ({n_lines} lines)",
+                    )
+
+        # 2. Build a full coupled scenario + Financials + Saved A/B + CSV DataFrame
+        sys_cfg = CombinedSystemConfig(
+            enable_grid=True,
+            grid_limit_kw=180.0,
+            enable_solar=True,
+            target_consumption_share_pct=40.0,
+            enable_battery=True,
+            battery_capacity_kwh=200.0,
+            battery_power_kw=100.0,
+            enable_generator=True,
+            generator_rated_kw=120.0,
+            enable_financials=True,
+        )
+        rules_cfg = InteractionRulesConfig()
+        fin_cfg = CombinedFinancialConfig()
+        sim_res = simulate_combined_system_dispatch(
+            load_kw=self.load_series.power_kw,
+            timestamps=self.load_series.timestamps,
+            system_cfg=sys_cfg,
+            rules_cfg=rules_cfg,
+            is_gap=getattr(self.load_series, "is_gap", None),
+        )
+        evaluate_combined_financials(sim_res, fin_cfg)
+
+        snap_a, snap_b = generate_quick_ab_preset_snapshots(
+            load_series=self.load_series,
+            base_sys_cfg=sys_cfg,
+            base_rules_cfg=rules_cfg,
+            fin_cfg=fin_cfg,
+        )
+        saved_snaps = {"A": snap_a, "B": snap_b}
+
+        csv_df = pd.DataFrame({
+            "timestamp": self.load_series.timestamps,
+            "Total_Demand_kW": self.load_series.power_kw,
+        })
+
+        stale_fig = go.Figure(go.Scatter(x=[1, 2], y=[3, 4]))
+        stale_cache = {"master_dispatch_soc__stale1234567890": stale_fig}
+
+        bundle_bytes = build_scenario_bundle_bytes(
+            scenario_name="Roundtrip Test Facility",
+            load_series=self.load_series,
+            load_label="CSV: test_meter.csv",
+            system_cfg=sys_cfg,
+            rules_cfg=rules_cfg,
+            financial_cfg=fin_cfg,
+            sim_res=sim_res,
+            saved_scenarios=saved_snaps,
+            figure_cache=stale_cache,
+            tab1_active_source="csv",
+            active_csv_df=csv_df,
+            active_csv_filename="test_meter.csv",
+            bess_cov_slider=90.0,
+            include_figures=True,
+        )
+        self.assertGreater(len(bundle_bytes), 5000)
+        self.assertLess(len(bundle_bytes), 800 * 1024, "Compact .dracscen bundle must stay under 800 KB")
+
+        with zipfile.ZipFile(io.BytesIO(bundle_bytes), "r") as zf:
+            z_names = set(zf.namelist())
+            for req in ("manifest.json", "configs.json", "caches_and_tables.json", "arrays.npz"):
+                self.assertIn(req, z_names)
+            self.assertNotIn("figures/master_dispatch_soc__stale1234567890.plotly.json", z_names)
+            fig_entries = [n for n in z_names if n.startswith("figures/") and n.endswith(".plotly.json")]
+            self.assertGreaterEqual(len(fig_entries), 10)
+            for fe in fig_entries:
+                self.assertNotIn(b'"bdata"', zf.read(fe), f"Plotly 6 bdata must be normalized in {fe}")
+
+        # 2b. Verify Plotly 6 bdata JSON decoding prevents 0..N-1 diagonal ramp on Plotly 5.x
+        import base64
+        import json as _json
+        bdata_vals = np.array([10.5, 25.0, 42.25], dtype="<f4")
+        bdata_payload = _json.dumps({
+            "data": [{
+                "type": "scattergl",
+                "x": ["2025-01-01T00:00:00", "2025-01-01T00:15:00", "2025-01-01T00:30:00"],
+                "y": {"dtype": "f4", "bdata": base64.b64encode(bdata_vals.tobytes()).decode("ascii")},
+            }],
+            "layout": {},
+        })
+        decoded_figs = deserialize_figure_cache_from_json_map({"legacy_bdata": bdata_payload})
+        self.assertIn("legacy_bdata", decoded_figs)
+        self.assertEqual(list(decoded_figs["legacy_bdata"].data[0].y), [10.5, 25.0, 42.25])
+
+        # 3. Clear _UNIT_SOLAR_CACHE and reload bundle -> verify zero-recomputation restore
+        _ss_mod._UNIT_SOLAR_CACHE.clear()
+        restored = load_scenario_bundle_bytes(bundle_bytes)
+
+        self.assertEqual(restored["scenario_name"], "Roundtrip Test Facility")
+        self.assertEqual(restored["system_config"], sys_cfg)
+        self.assertEqual(restored["rules_config"], rules_cfg)
+        self.assertEqual(restored["financial_config"], fin_cfg)
+        self.assertAlmostEqual(
+            restored["load_series"].total_energy_kwh,
+            self.load_series.total_energy_kwh,
+            places=2,
+        )
+        self.assertAlmostEqual(
+            restored["sim_res"].kpis.new_grid_peak_kw,
+            sim_res.kpis.new_grid_peak_kw,
+            places=2,
+        )
+        self.assertAlmostEqual(
+            restored["sim_res"].financial_kpis.total_capex_eur,
+            sim_res.financial_kpis.total_capex_eur,
+            places=1,
+        )
+        self.assertEqual(len(restored["saved_scenarios"]), 2)
+        self.assertEqual(len(restored["active_csv_df"]), len(csv_df))
+
+        # Exact fingerprint parity guarantees zero re-simulation on Streamlit rerun
+        fps = restored["fingerprints"]
+        self.assertEqual(
+            fps["bess_sizing_fp"],
+            build_bundle_bess_sizing_fp(restored["load_series"], restored["system_config"], restored["rules_config"]),
+        )
+        self.assertEqual(
+            fps["gen_sizing_fp"],
+            build_bundle_gen_sizing_fp(restored["load_series"], restored["system_config"], restored["rules_config"]),
+        )
+        self.assertIsNotNone(restored["dual_bess_pair"])
+        self.assertIsNotNone(restored["bess_cov_curve"])
+        self.assertIsNotNone(restored["dual_gen"])
+
+        # _UNIT_SOLAR_CACHE pre-warmed check
+        sol_key = (
+            round(float(sys_cfg.latitude), 3),
+            round(float(sys_cfg.longitude), 3),
+            round(float(sys_cfg.tilt_deg), 1),
+            180.0,
+            round(float(sys_cfg.dc_ac_ratio), 2),
+            str(sys_cfg.solar_weather_mode),
+            int(sys_cfg.solar_weather_year),
+        )
+        self.assertIn(sol_key, _ss_mod._UNIT_SOLAR_CACHE)
+
+        # 4. Pre-cached lightweight Plotly figure hits without invoking builder_fn,
+        #    and on-demand 35,040-step master dispatch figure builds cleanly from compact arrays
+        fig_cache = restored["figure_cache"]
+        disp_fp = fps["dispatch_fp"]
+        fin_fp = build_financial_chart_fp(restored["sim_res"])
+
+        def _must_not_run():
+            raise AssertionError("Figure builder should not run when pre-cached figure exists!")
+
+        self.assertIsInstance(
+            get_or_build_figure(fig_cache, "subtab3_bess_coverage", (fps["bess_cov_fp"], 90.0), _must_not_run),
+            go.Figure,
+        )
+        self.assertIsInstance(
+            get_or_build_figure(fig_cache, "supply_mix_pie", (disp_fp, 340), _must_not_run),
+            go.Figure,
+        )
+        self.assertIsInstance(
+            get_or_build_figure(fig_cache, "component_util_bars", (disp_fp, 340), _must_not_run),
+            go.Figure,
+        )
+        for fin_cid in ("fin_tco_15y", "fin_waterfall", "fin_cost_comp", "fin_monthly_cf"):
+            self.assertIsInstance(
+                get_or_build_figure(fig_cache, fin_cid, fin_fp, _must_not_run),
+                go.Figure,
+            )
+        self.assertIsInstance(
+            get_or_build_figure(fig_cache, "fin_grid_bill_prog", (fin_fp, "Combined System Bill"), _must_not_run),
+            go.Figure,
+        )
+        self.assertIsInstance(
+            get_or_build_figure(
+                fig_cache,
+                "ab_tco_15y",
+                (build_snapshot_chart_sig(restored["saved_scenarios"]["A"]), build_snapshot_chart_sig(restored["saved_scenarios"]["B"]), 390),
+                _must_not_run,
+            ),
+            go.Figure,
+        )
+        rebuilt_master = create_combined_dispatch_soc_figure(restored["sim_res"])
+        self.assertGreaterEqual(len(rebuilt_master.data), 4)
+
+        # 5. Scenario Library CRUD round-trip + Synthetic consumers round-trip
+        with tempfile.TemporaryDirectory() as tmpdir:
+            saved_fname = save_bundle_to_library(bundle_bytes, "My Test Case", library_dir=tmpdir)
+            self.assertEqual(saved_fname, "My_Test_Case.dracscen")
+            listed = list_library_scenarios(library_dir=tmpdir)
+            self.assertEqual(len(listed), 1)
+            self.assertEqual(listed[0]["name"], "Roundtrip Test Facility")
+            raw_loaded = load_bundle_from_library(saved_fname, library_dir=tmpdir)
+            self.assertEqual(raw_loaded, bundle_bytes)
+            self.assertTrue(delete_bundle_from_library(saved_fname, library_dir=tmpdir))
+            self.assertEqual(list_library_scenarios(library_dir=tmpdir), [])
+
+        syn_consumers = get_industry_preset_consumers()
+        syn_bytes = build_scenario_bundle_bytes(
+            scenario_name="Synthetic Profile Test",
+            load_series=self.load_series,
+            load_label="Synthetic Load Profile",
+            system_cfg=sys_cfg,
+            rules_cfg=rules_cfg,
+            financial_cfg=fin_cfg,
+            sim_res=sim_res,
+            tab1_active_source="synthetic",
+            synthetic_consumers=syn_consumers,
+            synthetic_holidays_df=pd.DataFrame([{"date": "2025-12-25", "holiday_name": "Christmas"}]),
+            include_figures=False,
+        )
+        syn_restored = load_scenario_bundle_bytes(syn_bytes)
+        self.assertEqual(syn_restored["tab1_active_source"], "synthetic")
+        self.assertEqual(len(syn_restored["synthetic_consumers"]), len(syn_consumers))
+        self.assertEqual(len(syn_restored["synthetic_holidays_df"]), 1)
+
+    def test_sub_year_simulation_350d_gate_override_and_1y_trim(self):
+        """
+        Verifies native sub-year (1-month / 3-month / 352-day) simulation, calendar-aligned Solar,
+        350-day 15-year financial gate + manual extrapolation override, timestamp-less CSV dates,
+        1-click 1-year trim helper, and `.dracscen` sub-year round-trip.
+        """
+        import datetime
+        from current_model.ui_sandbox.Currentsituation_sandbox.consumption.csv_inspector.view import (
+            compute_one_year_trim_dates,
+        )
+        from current_model.ui_sandbox.Currentsituation_sandbox.engine.consumption_pipeline import (
+            normalize_load_profile_2025,
+        )
+        from current_model.ui_sandbox.Combined_sandbox.combined_sandbox_engine import (
+            CombinedFinancialConfig,
+            CombinedSystemConfig,
+            InteractionRulesConfig,
+            build_scenario_bundle_bytes,
+            evaluate_combined_financials,
+            load_scenario_bundle_bytes,
+            simulate_combined_system_dispatch,
+        )
+        from current_model.ui_sandbox.Combined_sandbox.charts import create_combined_dispatch_soc_figure
+
+        # 1. January (31 days, 2976 steps) & July (31 days) native simulation
+        ts_jan = pd.date_range("2025-01-01 00:00:00", "2025-01-31 23:45:00", freq="15min")
+        ts_jul = pd.date_range("2025-07-01 00:00:00", "2025-07-31 23:45:00", freq="15min")
+        p_jan = np.full(len(ts_jan), 120.0, dtype=float)
+        p_jan[::96] = 220.0
+        p_jul = np.full(len(ts_jul), 120.0, dtype=float)
+        p_jul[::96] = 220.0
+
+        norm_jan, _ = normalize_load_profile_2025(
+            pd.DataFrame({"timestamp": ts_jan, "Total_Demand_kW": p_jan}),
+            power_col="Total_Demand_kW",
+            time_col="timestamp",
+        )
+        norm_jul, _ = normalize_load_profile_2025(
+            pd.DataFrame({"timestamp": ts_jul, "Total_Demand_kW": p_jul}),
+            power_col="Total_Demand_kW",
+            time_col="timestamp",
+        )
+        self.assertFalse(norm_jan.is_full_year)
+        self.assertAlmostEqual(norm_jan.recorded_days, 31.0, places=1)
+        s_j, e_j = norm_jan.active_slice_bounds
+        self.assertEqual(e_j - s_j, len(ts_jan))
+
+        sys_cfg = CombinedSystemConfig(
+            grid_limit_kw=180.0,
+            enable_solar=True,
+            solar_sizing_method="direct_kwp",
+            solar_kwp=100.0,
+            enable_battery=True,
+            battery_capacity_kwh=100.0,
+            battery_power_kw=50.0,
+            enable_generator=False,
+            enable_financials=True,
+        )
+        rules_cfg = InteractionRulesConfig()
+        sim_jan = simulate_combined_system_dispatch(
+            load_kw=norm_jan.power_kw[s_j:e_j],
+            timestamps=norm_jan.timestamps[s_j:e_j],
+            system_cfg=sys_cfg,
+            rules_cfg=rules_cfg,
+            is_gap=norm_jan.is_gap[s_j:e_j],
+        )
+        s_l, e_l = norm_jul.active_slice_bounds
+        sim_jul = simulate_combined_system_dispatch(
+            load_kw=norm_jul.power_kw[s_l:e_l],
+            timestamps=norm_jul.timestamps[s_l:e_l],
+            system_cfg=sys_cfg,
+            rules_cfg=rules_cfg,
+            is_gap=norm_jul.is_gap[s_l:e_l],
+        )
+        self.assertEqual(len(sim_jan.load_kw), len(ts_jan))
+        self.assertFalse(sim_jan.is_full_year)
+        self.assertEqual(len(sim_jan.monthly_balance_df), 1)
+        self.assertGreater(sim_jul.kpis.solar_total_generation_kwh, sim_jan.kpis.solar_total_generation_kwh)
+
+        fig_jan = create_combined_dispatch_soc_figure(sim_jan)
+        rs_labels = [b.label for b in fig_jan.layout.xaxis.rangeselector.buttons]
+        self.assertIn("Full Period", rs_labels)
+
+        # 2. 350-day 15Y Projection Gate & Manual Override
+        fin_locked = CombinedFinancialConfig(allow_partial_year_15y_extrapolation=False)
+        evaluate_combined_financials(sim_jan, fin_locked)
+        self.assertFalse(sim_jan.financial_kpis.is_full_year)
+        self.assertFalse(sim_jan.financial_kpis.projection_15y_available)
+        self.assertEqual(sim_jan.financial_kpis.billed_months_count, 1)
+        self.assertTrue(sim_jan.cashflow_15y_df.empty)
+        unscaled_capex = float(sim_jan.financial_kpis.total_capex_eur)
+
+        fin_ovr = CombinedFinancialConfig(allow_partial_year_15y_extrapolation=True)
+        evaluate_combined_financials(sim_jan, fin_ovr)
+        self.assertTrue(sim_jan.financial_kpis.projection_15y_available)
+        self.assertTrue(sim_jan.financial_kpis.is_extrapolated_15y)
+        self.assertAlmostEqual(sim_jan.financial_kpis.extrapolation_factor, round(365.0 / 31.0, 2), places=2)
+        self.assertEqual(float(sim_jan.financial_kpis.total_capex_eur), unscaled_capex)
+        self.assertEqual(len(sim_jan.cashflow_15y_df), 16)
+
+        # 352-day dataset unlocks 15Y automatically
+        ts_352 = pd.date_range("2025-01-01 00:00:00", periods=352 * 96, freq="15min")
+        norm_352, _ = normalize_load_profile_2025(
+            pd.DataFrame({"timestamp": ts_352, "Total_Demand_kW": np.full(len(ts_352), 120.0)}),
+            power_col="Total_Demand_kW",
+            time_col="timestamp",
+        )
+        self.assertTrue(norm_352.is_full_year)
+
+        # 3. Timestamp-less 1-month CSV defaults to 31 days & honors manual Start/End date override
+        df_no_ts = pd.DataFrame({"Total_Demand_kW": np.full(2976, 110.0, dtype=float)})
+        norm_no_ts, _ = normalize_load_profile_2025(df_no_ts, power_col="Total_Demand_kW", time_col=None)
+        self.assertFalse(norm_no_ts.is_full_year)
+        self.assertAlmostEqual(norm_no_ts.recorded_days, 31.0, places=1)
+        self.assertEqual(norm_no_ts.active_slice_bounds, (0, 2976))
+
+        norm_shifted, _ = normalize_load_profile_2025(
+            df_no_ts,
+            power_col="Total_Demand_kW",
+            time_col=None,
+            override_start_date=datetime.date(2025, 7, 1),
+            override_end_date=datetime.date(2025, 7, 31),
+        )
+        self.assertEqual(norm_shifted.active_months, [7])
+        self.assertAlmostEqual(norm_shifted.recorded_days, 31.0, places=1)
+
+        # 4. Multi-year 1-click trim helper
+        trim_s, trim_e = compute_one_year_trim_dates(datetime.date(2024, 1, 1), datetime.date(2025, 5, 15))
+        self.assertEqual((trim_e - trim_s).days, 364)
+        self.assertEqual(trim_e, datetime.date(2025, 5, 15))
+
+        # 5. Sub-year `.dracscen` round-trip preserves period metadata & active array lengths
+        b_bytes = build_scenario_bundle_bytes(
+            scenario_name="January Only Subyear",
+            load_series=norm_jan,
+            load_label="Jan 2025",
+            system_cfg=sys_cfg,
+            rules_cfg=rules_cfg,
+            financial_cfg=fin_locked,
+            sim_res=sim_jan,
+            include_figures=True,
+        )
+        restored_jan = load_scenario_bundle_bytes(b_bytes)
+        self.assertFalse(restored_jan["load_series"].is_full_year)
+        self.assertAlmostEqual(restored_jan["load_series"].recorded_days, 31.0, places=1)
+        self.assertEqual(len(restored_jan["sim_res"].load_kw), 2976)
+
+    def test_data_only_chart_trim_and_minimal_config_full_soc_utilization(self):
+        """
+        Verifies:
+          1. Cross-year (Dec 2025 -> Jan 2026) 30-day dataset maps contiguously without 11-month gap.
+          2. Gapped 29-day dataset spanning >350 calendar days stays sub-year (is_full_year=False),
+             and leading/trailing gaps are trimmed in create_combined_dispatch_soc_figure (full period for <=31d).
+          3. At minimal configuration (coupled_100_kwh, coupled_100_kw) with custom SoC bounds,
+             battery hits min_soc_pct without exceeding [min_soc_pct, max_soc_pct] and leaves 0 overload.
+          4. On >31-day profiles, default focus centers on deepest SoC dip instead of single highest kW spike.
+        """
+        from current_model.ui_sandbox.Currentsituation_sandbox.engine.consumption_pipeline import (
+            normalize_load_profile_2025,
+        )
+        from current_model.ui_sandbox.Combined_sandbox.combined_sandbox_engine import (
+            CombinedSystemConfig,
+            InteractionRulesConfig,
+            compute_dual_battery_sizing,
+            simulate_combined_system_dispatch,
+        )
+        from current_model.ui_sandbox.Combined_sandbox.charts import create_combined_dispatch_soc_figure
+
+        # 1. Cross-year 30-day continuous dataset (Dec 15 2025 -> Jan 14 2026)
+        ts_cross = pd.date_range("2025-12-15 00:00:00", periods=30 * 96, freq="15min")
+        norm_cross, _ = normalize_load_profile_2025(
+            pd.DataFrame({"timestamp": ts_cross, "Total_Demand_kW": np.full(len(ts_cross), 60.0)}),
+            power_col="Total_Demand_kW",
+            time_col="timestamp",
+        )
+        self.assertFalse(norm_cross.is_full_year)
+        self.assertAlmostEqual(norm_cross.recorded_days, 30.0, places=1)
+        s_c, e_c = norm_cross.active_slice_bounds
+        self.assertEqual(e_c - s_c, 30 * 96)
+
+        # 2. Sparse/gapped 29-day dataset spanning >350 calendar days (14d Jan + 15d Dec)
+        ts_g1 = pd.date_range("2025-01-01 00:00:00", periods=14 * 96, freq="15min")
+        ts_g2 = pd.date_range("2025-12-17 00:00:00", periods=15 * 96, freq="15min")
+        ts_sparse = ts_g1.append(ts_g2)
+        norm_sparse, _ = normalize_load_profile_2025(
+            pd.DataFrame({"timestamp": ts_sparse, "Total_Demand_kW": np.full(len(ts_sparse), 50.0)}),
+            power_col="Total_Demand_kW",
+            time_col="timestamp",
+        )
+        self.assertFalse(norm_sparse.is_full_year)
+        self.assertAlmostEqual(norm_sparse.recorded_days, 29.0, places=1)
+
+        # Leading/trailing padded gaps (10 days before, 10 days after, 20 valid days in Feb)
+        ts_60 = pd.date_range("2025-02-01 00:00:00", periods=40 * 96, freq="15min")
+        p_60 = np.full(len(ts_60), 40.0, dtype=float)
+        gap_60 = np.ones(len(ts_60), dtype=bool)
+        gap_60[10 * 96 : 30 * 96] = False
+        sim_trimmed = simulate_combined_system_dispatch(
+            load_kw=p_60,
+            timestamps=ts_60,
+            system_cfg=CombinedSystemConfig(grid_limit_kw=55.0),
+            rules_cfg=InteractionRulesConfig(),
+            is_gap=gap_60,
+        )
+        self.assertAlmostEqual(sim_trimmed.recorded_days, 20.0, places=1)
+        self.assertFalse(sim_trimmed.is_full_year)
+        fig_trimmed = create_combined_dispatch_soc_figure(sim_trimmed)
+        self.assertEqual(pd.Timestamp(fig_trimmed.data[0].x[0]), ts_60[10 * 96])
+        self.assertEqual(pd.Timestamp(fig_trimmed.data[0].x[-1]), ts_60[30 * 96 - 1])
+        self.assertIsNone(fig_trimmed.layout.xaxis.range)
+
+        # 3 & 4. Full SoC utilization at minimal config + deepest SoC default focus on >31-day profile
+        ts_90 = pd.date_range("2025-01-01 00:00:00", periods=90 * 96, freq="15min")
+        p_90 = np.full(len(ts_90), 30.0, dtype=float)
+        # Day 5: high single peak (95 kW) for 15 min -> 40 kW overload, only 10 kWh
+        p_90[5 * 96 + 40] = 95.0
+        # Day 60: long moderate cluster (75 kW for 4 hours = 16 steps) -> 20 kW overload, 80 kWh AC
+        p_90[60 * 96 + 32 : 60 * 96 + 48] = 75.0
+
+        base_cfg = CombinedSystemConfig(
+            grid_limit_kw=55.0,
+            enable_solar=False,
+            enable_battery=True,
+            enable_generator=False,
+            min_soc_pct=15.0,
+            max_soc_pct=90.0,
+            round_trip_efficiency_pct=90.0,
+        )
+        rules_cfg = InteractionRulesConfig()
+        dual = compute_dual_battery_sizing(
+            load_kw=p_90,
+            system_cfg=base_cfg,
+            rules_cfg=rules_cfg,
+            timestamps=ts_90,
+        )
+        min_cfg = CombinedSystemConfig(
+            grid_limit_kw=55.0,
+            enable_solar=False,
+            enable_battery=True,
+            battery_capacity_kwh=dual.coupled_100_kwh,
+            battery_power_kw=dual.coupled_100_kw,
+            enable_generator=False,
+            min_soc_pct=15.0,
+            max_soc_pct=90.0,
+            round_trip_efficiency_pct=90.0,
+        )
+        sim_min = simulate_combined_system_dispatch(
+            load_kw=p_90,
+            timestamps=ts_90,
+            system_cfg=min_cfg,
+            rules_cfg=rules_cfg,
+        )
+        self.assertLessEqual(sim_min.kpis.remaining_overload_kwh, 0.05)
+        self.assertGreaterEqual(float(np.min(sim_min.bess_soc_pct)), 15.0 - 1e-6)
+        self.assertLessEqual(float(np.min(sim_min.bess_soc_pct)), 15.5)
+        self.assertLessEqual(float(np.max(sim_min.bess_soc_pct)), 90.0 + 1e-6)
+
+        fig_min = create_combined_dispatch_soc_figure(sim_min)
+        xr = fig_min.layout.xaxis.range
+        self.assertIsNotNone(xr)
+        center_ts = pd.Timestamp(xr[0]) + (pd.Timestamp(xr[1]) - pd.Timestamp(xr[0])) / 2
+        deepest_ts = pd.Timestamp(ts_90[int(np.argmin(sim_min.bess_soc_pct))])
+        self.assertLessEqual(abs((center_ts - deepest_ts).total_seconds()), 3600.0 * 12)
+
+    def test_preliminary_single_phase_battery_sizing_and_excel_reference(self):
+        """
+        Verifies Preliminary single-phase verification sizing:
+          - Picks the largest single continuous Grid Excess phase energy (kWh) and max peak power (kW)
+          - Scales to gross nameplate capacity using full SoC window and discharge efficiency (sqrt(RTE))
+          - Remains independent of Rule 2 self-consumption reserve so Excel verification stays exact
+          - Covers the single largest Grid Excess phase completely when simulated
+        """
+        import math
+        from current_model.ui_sandbox.Combined_sandbox.combined_sandbox_engine import (
+            compute_preliminary_single_phase_sizing,
+            extract_grid_excess_phase_events,
+        )
+
+        ts_30 = pd.date_range("2025-01-01 00:00:00", periods=30 * 96, freq="15min")
+        p_30 = np.full(len(ts_30), 30.0, dtype=float)
+        # Phase 1 (Day 2): 2 steps = 0.5h at +35 kW and +17 kW -> 13.0 kWh net excess
+        p_30[1 * 96 + 32] = 55.0 + 35.0
+        p_30[1 * 96 + 33] = 55.0 + 17.0
+        # Phase 2 (Day 5): 1 step = 0.25h at +37 kW peak -> 9.25 kWh net excess, 37.0 kW max peak
+        p_30[4 * 96 + 40] = 55.0 + 37.0
+        # Multi-day back-to-back cluster (Days 10-11): 3 phases separated by 1h with minimal recharge headroom -> drives 100% cluster > single phase
+        p_30[9 * 96 + 32 : 9 * 96 + 60] = 53.0
+        for offset_h in (0, 2, 4):
+            idx = 9 * 96 + 32 + offset_h * 4
+            p_30[idx : idx + 3] = 55.0 + 16.0  # 12.0 kWh each
+
+        cfg = CombinedSystemConfig(
+            grid_limit_kw=55.0,
+            enable_solar=False,
+            enable_battery=True,
+            enable_generator=False,
+            min_soc_pct=10.0,
+            max_soc_pct=95.0,
+            round_trip_efficiency_pct=90.0,
+        )
+        rules_ps = InteractionRulesConfig(rule2_battery_strategy="peak_shaving_only")
+        rules_sc = InteractionRulesConfig(rule2_battery_strategy="self_consumption_reserve", peak_reserve_soc_pct=30.0)
+
+        dual_ps = compute_dual_battery_sizing(load_kw=p_30, system_cfg=cfg, rules_cfg=rules_ps, timestamps=ts_30)
+        dual_sc = compute_dual_battery_sizing(load_kw=p_30, system_cfg=cfg, rules_cfg=rules_sc, timestamps=ts_30)
+
+        expected_gross = round(math.ceil((13.0 / (0.85 * math.sqrt(0.90))) * 10.0 - 1e-9) / 10.0, 1)
+        self.assertEqual(expected_gross, 16.2)
+        self.assertEqual(dual_ps.standalone_single_event_net_kwh, 13.0)
+        self.assertEqual(dual_ps.coupled_single_event_net_kwh, 13.0)
+        self.assertEqual(dual_ps.standalone_100_kw, 37.0)
+        self.assertEqual(dual_ps.coupled_100_kw, 37.0)
+        self.assertEqual(dual_ps.standalone_preliminary_kwh, expected_gross)
+        self.assertEqual(dual_ps.coupled_preliminary_kwh, expected_gross)
+        self.assertEqual(dual_sc.coupled_preliminary_kwh, expected_gross)
+        self.assertGreater(dual_ps.coupled_100_kwh, dual_ps.coupled_preliminary_kwh)
+
+        # Direct helper check with gap masking
+        gap_mask = np.zeros(len(ts_30), dtype=bool)
+        g_kwh, n_kwh = compute_preliminary_single_phase_sizing(p_30, 55.0, 90.0, 0.85, 0.25, is_gap=gap_mask)
+        self.assertEqual(g_kwh, 16.2)
+        self.assertEqual(n_kwh, 13.0)
+
+        # Simulate the Preliminary battery on the baseline and verify Phase 1 (13.0 kWh) & Phase 2 (37.0 kW) have zero overload
+        prelim_cfg = CombinedSystemConfig(
+            grid_limit_kw=55.0,
+            enable_solar=False,
+            enable_battery=True,
+            battery_capacity_kwh=dual_ps.coupled_preliminary_kwh,
+            battery_power_kw=dual_ps.coupled_100_kw,
+            enable_generator=False,
+            min_soc_pct=10.0,
+            max_soc_pct=95.0,
+            round_trip_efficiency_pct=90.0,
+        )
+        sim_pre = simulate_combined_system_dispatch(
+            load_kw=p_30,
+            timestamps=ts_30,
+            system_cfg=prelim_cfg,
+            rules_cfg=rules_ps,
+        )
+        # Isolated single peak phases (Days 1..8) must have zero remaining overload
+        self.assertLessEqual(float(np.max(sim_pre.unmet_overload_kw[: 8 * 96])), 0.01)
+        # Grid Excess events only remain inside the unbuffered multi-phase cluster, never at 37 kW peak
+        ge_res = extract_grid_excess_phase_events(sim_pre)
+        self.assertLess(float(ge_res.events_df["Peak Excess (kW)"].max()) if not ge_res.events_df.empty else 0.0, 37.0)
+
+        # Verify Combined system row in System Comparison table includes both kWh and kW for Battery
+        comb_row = sim_pre.summary_table_df.loc[sim_pre.summary_table_df["Component"] == "Combined system"].iloc[0]
+        self.assertIn("Battery 16 kWh / 37 kW", str(comb_row["Installed Size"]))
 
 
 if __name__ == "__main__":

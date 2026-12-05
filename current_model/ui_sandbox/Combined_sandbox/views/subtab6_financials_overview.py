@@ -200,6 +200,47 @@ def _render_pdf_export_fragment(sim_res) -> None:
 
 def _render_subtab6_3_executive_overview(sim_res, cur_sys: CombinedSystemConfig, cur_fin: CombinedFinancialConfig) -> None:
     """Sub-Tab 6.3: Executive Summary, 15-Year Dynamics, Component Cost Matrix & Financial Charts."""
+    fin_kpis_pre = sim_res.financial_kpis
+    is_full_yr = bool(getattr(fin_kpis_pre, "is_full_year", True))
+    rec_days = float(getattr(fin_kpis_pre, "recorded_days", 365.0) or 365.0)
+    billed_mos = int(getattr(fin_kpis_pre, "billed_months_count", 12) or 12)
+
+    if not is_full_yr:
+        with st.container(border=True):
+            c_gate_txt, c_gate_tog = st.columns([2.2, 1.4])
+            with c_gate_txt:
+                st.markdown(
+                    f"**:material/calendar_month: Partial-Year Dataset ({rec_days:.0f} days / {billed_mos} mo):** "
+                    f"At least **350 days** of recorded load data are required for an unextrapolated 15-year financial projection."
+                )
+            with c_gate_tog:
+                allow_ovr = st.toggle(
+                    "Allow 15-Year Extrapolation from Partial-Year Data (Manual Override)",
+                    value=bool(getattr(cur_fin, "allow_partial_year_15y_extrapolation", False)),
+                    key="comb_fin_allow_partial_15y_toggle",
+                )
+            if allow_ovr != bool(getattr(cur_fin, "allow_partial_year_15y_extrapolation", False)):
+                cur_fin.allow_partial_year_15y_extrapolation = bool(allow_ovr)
+                evaluate_combined_financials(sim_res, cur_fin)
+                st.session_state.pop("comb_cached_excel_bytes", None)
+                st.rerun(scope="fragment")
+
+        fin_kpis_pre = sim_res.financial_kpis
+        if not bool(getattr(fin_kpis_pre, "projection_15y_available", True)):
+            st.info(
+                f":material/lock: **15-Year Financial Overview Paused ({rec_days:.0f} / 350 days recorded):** "
+                f"Sub-Tabs **6.1 Electricity Bill** and **6.2 Hardware & Running Costs** show exact billing for your {billed_mos}-month period. "
+                f"Upload at least 350 days of data (or enable the manual override toggle above) to project 15 years forward."
+            )
+            return
+
+    if bool(getattr(fin_kpis_pre, "is_extrapolated_15y", False)):
+        ext_f = float(getattr(fin_kpis_pre, "extrapolation_factor", 1.0) or 1.0)
+        st.warning(
+            f":material/warning: **Manual Override Active — 15-Year Projection Extrapolated from {rec_days:.0f} Days ({ext_f:.2f}x):** "
+            f"Annualized values for the 15-year trajectory are linearly scaled strictly from your recorded {rec_days:.0f}-day dataset and may contain seasonal bias."
+        )
+
     # Long-Term Escalation, Degradation & Discount Rate Form
     with st.form("comb_fin_longterm_form"):
         st.markdown("##### :material/trending_up: Price Increases & Lifespan")
@@ -286,10 +327,12 @@ def _render_subtab6_3_executive_overview(sim_res, cur_sys: CombinedSystemConfig,
             subtext=capex_subtext,
             status="default",
         )
+    yr_lbl = f"{billed_mos} mo" if not is_full_yr else "yr"
+    yr_title = f"({billed_mos} mo)" if not is_full_yr else "(Year 1)"
     with fk2:
         render_kpi_card(
-            title="Annual Savings (Year 1)",
-            value=f"{_fmt_curr(fin_kpis.annual_savings_eur, curr, signed=True)} / yr",
+            title=f"Period Savings {yr_title}" if not is_full_yr else "Annual Savings (Year 1)",
+            value=f"{_fmt_curr(fin_kpis.annual_savings_eur, curr, signed=True)} / {yr_lbl}",
             subtext=f"New OPEX: {_fmt_curr(fin_kpis.total_annual_opex_eur, curr)} vs. {_fmt_curr(fin_kpis.baseline_total_opex_eur, curr)} current situation",
             status="ok" if fin_kpis.annual_savings_eur > 0 else "alert",
         )

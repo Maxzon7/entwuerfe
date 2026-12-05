@@ -12,6 +12,7 @@ from .formatting import (
 )
 from .models_and_presets import (
     ENGINE_VERSION,
+    FULL_YEAR_MIN_DAYS,
     MONTH_NAMES_SHORT,
     SOLAR_SITE_PRESETS,
     FUEL_SPECS,
@@ -37,6 +38,7 @@ from .models_and_presets import (
 )
 from .solar_and_sizing import (
     get_unit_solar_generation_profile,
+    slice_unit_solar_to_timestamps,
     derive_solar_sizing_and_formula,
     determine_smart_modular_units,
     _longest_true_run_steps,
@@ -84,6 +86,7 @@ from .grid_excess_phase_events import (
     GridExcessPhaseEventsResult,
     extract_grid_excess_phase_events,
     summarize_grid_excess_window_energy,
+    compute_preliminary_single_phase_sizing,
 )
 from .phase_overview_engine import (
     PHASE_SUMMARY_COLUMNS,

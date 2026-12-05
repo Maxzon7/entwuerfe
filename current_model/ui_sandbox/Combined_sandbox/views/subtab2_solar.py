@@ -17,6 +17,7 @@ from .state_and_helpers import (
     SOLAR_SITE_PRESETS,
     CombinedSystemConfig,
     get_unit_solar_generation_profile,
+    slice_unit_solar_to_timestamps,
     derive_solar_sizing_and_formula,
     compute_standalone_solar_production_summary,
     compute_synced_solar_pair,
@@ -27,6 +28,7 @@ from .state_and_helpers import (
     summarize_solar_window_energy,
     normalize_date_range_input,
     _load_fingerprint,
+    _extract_active_simulation_arrays,
     _physical_sys_tuple,
     _rules_tuple,
     _activate_module_callback,
@@ -112,6 +114,7 @@ def _render_solar_production_fragment(
         system_cfg=cur_sys,
         solar_derivation=solar_deriv,
         n_steps=len(timestamps) if timestamps is not None and len(timestamps) > 0 else 35040,
+        timestamps=timestamps,
     )
     inv_kw = float(prod_summary["inverter_ac_kw"])
     prod_kwh = float(prod_summary["production_kwh"])
@@ -245,6 +248,7 @@ def render_subtab2_solar(load_series: LoadSeries2025) -> None:
     is_active = bool(cur_sys.enable_solar)
     ann_kwh = float(load_series.total_energy_kwh)
 
+    act_sol_ts, _, _, rec_days_sol, is_full_yr_sol = _extract_active_simulation_arrays(load_series)
     if not is_active:
         with st.container(border=True):
             b_col1, b_col2 = st.columns([2.5, 1.2])
@@ -507,7 +511,7 @@ def render_subtab2_solar(load_series: LoadSeries2025) -> None:
                     }
                     st.session_state.pop("comb_cached_excel_bytes", None)
                     st.rerun()
-        _, spec_yield, solar_src_label = get_unit_solar_generation_profile(
+        unit_sol_arr, annual_spec_yield, solar_src_label = get_unit_solar_generation_profile(
             latitude=eff_lat,
             longitude=eff_lon,
             tilt_deg=float(cur_sys.tilt_deg),
@@ -516,10 +520,21 @@ def render_subtab2_solar(load_series: LoadSeries2025) -> None:
             weather_mode=eff_w_mode,
             selected_year=eff_w_year,
         )
+        sliced_sol_u = slice_unit_solar_to_timestamps(unit_sol_arr, act_sol_ts, len(act_sol_ts))
+        spec_yield = (
+            max(1.0, float(sum(sliced_sol_u) * 0.25))
+            if (not is_full_yr_sol and len(act_sol_ts) > 0)
+            else annual_spec_yield
+        )
         site_disp = st.session_state.get("comb_solar_site_name", "Amsterdam, Netherlands")
+        yield_note = (
+            f"Specific Yield: **{spec_yield:,.0f} kWh/kWp/year**"
+            if is_full_yr_sol
+            else f"Period Yield ({rec_days_sol:.0f}d): **{spec_yield:,.0f} kWh/kWp** (Annual ref: {annual_spec_yield:,.0f} kWh/kWp/yr)"
+        )
         st.caption(
             f"Data source: **{solar_src_label}** | Location: **{site_disp}** "
-            f"(`{eff_lat:.4f}°N, {eff_lon:.4f}°E`) | Specific Yield: **{spec_yield:,.0f} kWh/kWp/year**"
+            f"(`{eff_lat:.4f}°N, {eff_lon:.4f}°E`) | {yield_note}"
         )
 
         with st.expander("Location Map & Pin Selection", expanded=False, icon=":material/map:"):
@@ -743,28 +758,6 @@ def render_subtab2_solar(load_series: LoadSeries2025) -> None:
             )
             st.markdown(table_html, unsafe_allow_html=True)
 
-            flow_html = (
-                '<div style="background-color:#0b1329; border:1px solid #334155; border-radius:8px; padding:10px 14px; margin-bottom:8px; '
-                'display:flex; flex-wrap:wrap; align-items:center; justify-content:space-between; gap:8px;">'
-                f'<div style="background-color:#1e293b; border-left:3px solid #FACC15; border-radius:6px; padding:6px 10px; flex:1; min-width:130px;">'
-                f'<div style="font-size:0.70rem; color:#94a3b8;">System Size</div>'
-                f'<div style="font-size:0.95rem; color:#f8fafc; font-weight:700;">{fmt_num(solar_deriv.installed_kwp, 1)} kWp</div></div>'
-                '<div style="color:#64748b; font-weight:800;">&times;</div>'
-                f'<div style="background-color:#1e293b; border-left:3px solid #38BDF8; border-radius:6px; padding:6px 10px; flex:1; min-width:150px;">'
-                f'<div style="font-size:0.70rem; color:#94a3b8;">Sun at Location</div>'
-                f'<div style="font-size:0.95rem; color:#f8fafc; font-weight:700;">{fmt_num(solar_deriv.specific_yield_kwh_per_kwp, 0)} kWh/kWp/yr</div></div>'
-                '<div style="color:#64748b; font-weight:800;">=</div>'
-                f'<div style="background-color:#1e293b; border-left:3px solid #22C55E; border-radius:6px; padding:6px 10px; flex:1; min-width:150px;">'
-                f'<div style="font-size:0.70rem; color:#94a3b8;">Yearly Production</div>'
-                f'<div style="font-size:0.95rem; color:#f8fafc; font-weight:700;">{fmt_num(solar_deriv.expected_annual_yield_kwh, 0)} kWh/yr</div></div>'
-                '<div style="color:#38BDF8; font-weight:800;">&rarr;</div>'
-                f'<div style="background-color:#06281e; border:1.5px solid #22C55E; border-radius:6px; padding:6px 10px; flex:1; min-width:140px;">'
-                f'<div style="font-size:0.70rem; color:#86EFAC; font-weight:700;">vs. Annual Demand</div>'
-                f'<div style="font-size:0.95rem; color:#ffffff; font-weight:800;">{fmt_num(solar_deriv.effective_share_pct, 1)}%</div></div>'
-                '</div>'
-            )
-            st.markdown(flow_html, unsafe_allow_html=True)
-
             st.caption(
                 "Yearly production is not the same as power used directly on site — sunny midday surplus is fed into the grid "
                 "unless a battery stores it. Inspect pure PV output in **Solar Production** below or compare against load in the **Power Flow** chart."
@@ -789,7 +782,7 @@ def render_subtab2_solar(load_series: LoadSeries2025) -> None:
                 _rules_tuple(st.session_state["comb_rules_cfg"]),
             )
             _render_solar_production_fragment(
-                timestamps=load_series.timestamps,
+                timestamps=act_sol_ts,
                 cur_sys=cur_sys,
                 solar_deriv=solar_deriv,
                 is_active=is_active,

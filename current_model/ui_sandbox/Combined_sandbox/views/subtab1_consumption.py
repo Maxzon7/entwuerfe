@@ -14,6 +14,7 @@ from .state_and_helpers import (
     synthesize_edemsa_salentein_load_profile_2025,
     render_tab1_consumption,
     apply_utility_tariff_presets,
+    _extract_active_simulation_arrays,
     _sync_shared_load_series,
 )
 from .subtab6_financials_bill_and_hardware import _queue_fin_cfg_widget_sync
@@ -51,11 +52,12 @@ def render_subtab1_consumption(load_series: LoadSeries2025) -> None:
     Renders Subtab 1: Consumption (1-Click Reference Scenarios, CSV upload, and 4 Base KPIs).
     """
     cur_sys: CombinedSystemConfig = st.session_state["comb_system_cfg"]
-    load_kw = load_series.power_kw
+    _, act_load_kw, act_gap, rec_days, is_full_yr = _extract_active_simulation_arrays(load_series)
+    valid_load = act_load_kw[~act_gap] if (len(act_load_kw) > 0 and np.any(~act_gap)) else act_load_kw
     ann_kwh = float(load_series.total_energy_kwh)
     peak_kw = float(load_series.peak_demand_kw)
-    avg_kw = float(np.mean(load_kw)) if len(load_kw) > 0 else 0.0
-    over_arr = np.maximum(0.0, load_kw - float(cur_sys.grid_limit_kw))
+    avg_kw = float(np.mean(valid_load)) if len(valid_load) > 0 else 0.0
+    over_arr = np.maximum(0.0, act_load_kw - float(cur_sys.grid_limit_kw))
     over_kw = float(np.max(over_arr)) if len(over_arr) > 0 else 0.0
     over_hrs = float(np.sum(over_arr > 0.05) * 0.25)
     over_kwh = float(np.sum(over_arr) * 0.25)
@@ -64,9 +66,9 @@ def render_subtab1_consumption(load_series: LoadSeries2025) -> None:
     k1, k2, k3, k4 = st.columns(4)
     with k1:
         render_kpi_card(
-            title="Annual Consumption",
+            title="Annual Consumption" if is_full_yr else f"Period Consumption ({rec_days:.0f} days)",
             value=f"{ann_kwh:,.0f} kWh",
-            subtext="Total annual electricity demand",
+            subtext="Total annual electricity demand" if is_full_yr else f"Recorded demand across {rec_days:.0f} days",
             status="default",
         )
     with k2:

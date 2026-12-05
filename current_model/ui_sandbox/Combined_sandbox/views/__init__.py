@@ -9,6 +9,7 @@ from .state_and_helpers import (
     simulate_combined_system_dispatch,
     _init_session_defaults,
     _get_active_load_series,
+    _extract_active_simulation_arrays,
     _load_fingerprint,
     _physical_sys_tuple,
     _rules_tuple,

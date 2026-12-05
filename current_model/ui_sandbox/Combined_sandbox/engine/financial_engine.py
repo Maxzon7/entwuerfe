@@ -145,8 +145,15 @@ def evaluate_combined_financials(
     gen_shave_kw_m = _arrs["gen_shave_kw_m"]
     sol_via_bess_m = _arrs["sol_via_bess_m"]
 
-    # 3. Monthly 4-Pillar / Single-Utility Grid & Operational Costs (12 Months)
+    # 3. Monthly 4-Pillar / Single-Utility Grid & Operational Costs (Active Period Months)
     mb_df = sim_res.monthly_balance_df
+    recorded_days = float(getattr(sim_res, "recorded_days", 365.0) or 365.0)
+    is_full_year = bool(getattr(sim_res, "is_full_year", recorded_days >= 350.0))
+    n_billed_months = max(1, len(mb_df)) if not mb_df.empty else 12
+    period_frac = 1.0 if is_full_year else min(1.0, max(1.0 / 365.0, recorded_days / 365.0))
+    billed_months_f = float(n_billed_months)
+    allow_partial_15y = bool(getattr(fin_cfg, "allow_partial_year_15y_extrapolation", False))
+
     monthly_cost_rows = []
     dso_monthly_rows = []
     supplier_monthly_rows = []
@@ -157,10 +164,11 @@ def evaluate_combined_financials(
 
     total_cons_kwh_mb = float(mb_df["Consumption (kWh)"].sum()) if not mb_df.empty else 0.0
     total_imp_kwh_mb = float(mb_df["Combined Grid Import (kWh)"].sum()) if not mb_df.empty else 0.0
+    period_tax_credit = annual_tax_credit * period_frac
     base_gross_tax_tot = total_cons_kwh_mb * tax_kwh_rate
     comb_gross_tax_tot = total_imp_kwh_mb * tax_kwh_rate
-    base_credit_ratio = min(1.0, annual_tax_credit / base_gross_tax_tot) if base_gross_tax_tot > 1e-9 else 0.0
-    comb_credit_ratio = min(1.0, annual_tax_credit / comb_gross_tax_tot) if comb_gross_tax_tot > 1e-9 else 0.0
+    base_credit_ratio = min(1.0, period_tax_credit / base_gross_tax_tot) if base_gross_tax_tot > 1e-9 else 0.0
+    comb_credit_ratio = min(1.0, period_tax_credit / comb_gross_tax_tot) if comb_gross_tax_tot > 1e-9 else 0.0
 
     base_p1_sum = 0.0
     base_p2_sum = 0.0
@@ -224,6 +232,8 @@ def evaluate_combined_financials(
 
     solar_om_annual = hw_res["solar_om_annual"]
     battery_om_annual = hw_res["battery_om_annual"]
+    solar_om_period = solar_om_annual if is_full_year else solar_om_annual * (billed_months_f / 12.0)
+    battery_om_period = battery_om_annual if is_full_year else battery_om_annual * (billed_months_f / 12.0)
     gen_lump_svc_monthly = hw_res["gen_lump_svc_annual"] / 12.0
     sol_om_monthly = solar_om_annual / 12.0
     bat_om_monthly = battery_om_annual / 12.0
@@ -606,55 +616,82 @@ def evaluate_combined_financials(
     solar_export_kwh = float(getattr(kpis, "solar_export_kwh", 0.0)) if cfg.enable_solar else 0.0
     solar_export_rev_y1 = (solar_export_kwh * max(0.0, float(fin_cfg.solar_export_feed_in_eur_kwh))) if cfg.enable_solar else 0.0
 
-    system_om_and_fuel_y1 = solar_om_annual + battery_om_annual + gen_total_opex
+    system_om_and_fuel_y1 = solar_om_period + battery_om_period + gen_total_opex
     gross_bill_savings_y1 = (baseline_total_opex - combined_grid_total) + solar_export_rev_y1
     total_annual_opex = combined_grid_total + system_om_and_fuel_y1 - solar_export_rev_y1
     annual_savings = baseline_total_opex - total_annual_opex
 
-    # Split Year-1 grid savings into volumetric energy/tax savings (degrades) vs. peak/penalty savings (stable)
+    # Split Year-1 / period grid savings into volumetric energy/tax savings (degrades) vs. peak/penalty savings (stable)
     base_vol_portion = (base_supp_energy_sum + base_dso_vol_sum) * (1.0 + tax_pct) + base_tax_kwh_sum
     comb_vol_portion = (comb_supp_energy_sum + comb_dso_vol_sum) * (1.0 + tax_pct) + comb_tax_kwh_sum
     grid_vol_savings = base_vol_portion - comb_vol_portion
     grid_peak_pen_savings = (baseline_total_opex - combined_grid_total) - grid_vol_savings
 
-    # 4. 15-Year Dynamic Lifecycle Cashflow, TCO & NPV Calculation
+    # 4. 15-Year Dynamic Lifecycle Cashflow, TCO & NPV Calculation (Full Year >= 350d or Manual Override)
     r_disc = max(0.0, float(fin_cfg.discount_rate_pct)) / 100.0
     sys_energy_y1 = (
         float(getattr(kpis, "solar_total_supplied_kwh", 0.0))
         + float(getattr(kpis, "battery_total_discharged_kwh", 0.0))
         + float(getattr(kpis, "generator_to_load_kwh", 0.0))
     )
-    proj = compute_15y_lifecycle_projection(
-        total_capex=total_capex,
-        battery_aug_eur=battery_aug_eur,
-        aug_yr=int(fin_cfg.battery_augmentation_year),
-        baseline_total_opex=baseline_total_opex,
-        combined_grid_total=combined_grid_total,
-        system_om_and_fuel_y1=system_om_and_fuel_y1,
-        solar_export_rev_y1=solar_export_rev_y1,
-        annual_savings=annual_savings,
-        sys_energy_y1=sys_energy_y1,
-        solar_capex=solar_capex,
-        solar_om_annual=solar_om_annual,
-        solar_total_generation_kwh=float(getattr(kpis, "solar_total_generation_kwh", 0.0)),
-        enable_solar=bool(cfg.enable_solar),
-        discount_rate_pct=float(fin_cfg.discount_rate_pct),
-        tariff_escalation_pct_pa=float(fin_cfg.tariff_escalation_pct_pa),
-        om_inflation_pct_pa=float(fin_cfg.om_inflation_pct_pa),
-        system_degradation_pct_pa=float(fin_cfg.system_degradation_pct_pa),
-        bill_volume_avoided_y1=grid_vol_savings,
-        bill_peak_avoided_y1=grid_peak_pen_savings,
-    )
-    cashflow_rows = proj["cashflow_rows"]
-    simple_payback_years = proj["simple_payback_years"]
-    discounted_payback_years = proj["discounted_payback_years"]
-    npv_acc = proj["npv_acc"]
-    irr_val = proj["irr_val"]
-    tco_base_acc = proj["tco_base_acc"]
-    tco_comb_acc = proj["tco_comb_acc"]
-    sys_lcoe = proj["sys_lcoe"]
-    solar_iso_lcoe = proj["solar_iso_lcoe"]
-    bcr_15y = proj["bcr_15y"]
+    if is_full_year or allow_partial_15y:
+        extrap_factor = 1.0 if is_full_year else (365.0 / max(1.0, recorded_days))
+        is_extrapolated_15y = not is_full_year
+        projection_15y_available = True
+        proj_base_opex = baseline_total_opex * extrap_factor
+        proj_comb_grid = combined_grid_total * extrap_factor
+        proj_sys_om_fuel = (
+            system_om_and_fuel_y1
+            if is_full_year
+            else (solar_om_annual + battery_om_annual + gen_total_opex * extrap_factor)
+        )
+        proj_sol_exp_rev = solar_export_rev_y1 * extrap_factor
+        proj_ann_savings = proj_base_opex - (proj_comb_grid + proj_sys_om_fuel - proj_sol_exp_rev)
+        proj = compute_15y_lifecycle_projection(
+            total_capex=total_capex,
+            battery_aug_eur=battery_aug_eur,
+            aug_yr=int(fin_cfg.battery_augmentation_year),
+            baseline_total_opex=proj_base_opex,
+            combined_grid_total=proj_comb_grid,
+            system_om_and_fuel_y1=proj_sys_om_fuel,
+            solar_export_rev_y1=proj_sol_exp_rev,
+            annual_savings=proj_ann_savings,
+            sys_energy_y1=sys_energy_y1 * extrap_factor,
+            solar_capex=solar_capex,
+            solar_om_annual=solar_om_annual,
+            solar_total_generation_kwh=float(getattr(kpis, "solar_total_generation_kwh", 0.0)) * extrap_factor,
+            enable_solar=bool(cfg.enable_solar),
+            discount_rate_pct=float(fin_cfg.discount_rate_pct),
+            tariff_escalation_pct_pa=float(fin_cfg.tariff_escalation_pct_pa),
+            om_inflation_pct_pa=float(fin_cfg.om_inflation_pct_pa),
+            system_degradation_pct_pa=float(fin_cfg.system_degradation_pct_pa),
+            bill_volume_avoided_y1=grid_vol_savings * extrap_factor,
+            bill_peak_avoided_y1=grid_peak_pen_savings * extrap_factor,
+        )
+        cashflow_rows = proj["cashflow_rows"]
+        simple_payback_years = proj["simple_payback_years"]
+        discounted_payback_years = proj["discounted_payback_years"]
+        npv_acc = proj["npv_acc"]
+        irr_val = proj["irr_val"]
+        tco_base_acc = proj["tco_base_acc"]
+        tco_comb_acc = proj["tco_comb_acc"]
+        sys_lcoe = proj["sys_lcoe"]
+        solar_iso_lcoe = proj["solar_iso_lcoe"]
+        bcr_15y = proj["bcr_15y"]
+    else:
+        extrap_factor = 1.0
+        is_extrapolated_15y = False
+        projection_15y_available = False
+        cashflow_rows = []
+        simple_payback_years = None
+        discounted_payback_years = None
+        npv_acc = 0.0
+        irr_val = None
+        tco_base_acc = 0.0
+        tco_comb_acc = 0.0
+        sys_lcoe = 0.0
+        solar_iso_lcoe = 0.0
+        bcr_15y = 0.0
 
     # Unit metrics & sub-ledger savings attribution
     ann_cons = max(1.0, float(kpis.annual_consumption_kwh))
@@ -714,22 +751,22 @@ def evaluate_combined_financials(
         baseline_pillar2_dso_eur=round(base_p2_sum, 0),
         baseline_pillar3_metering_eur=round(base_p3_sum, 0),
         baseline_pillar4_taxes_eur=round(base_p4_sum, 0),
-        baseline_energy_cost_eur=round(base_p1_sum + base_p4_sum - 12.0 * supp_fixed_mo, 0),
-        baseline_capacity_cost_eur=round(base_p2_sum - base_pen_sum - 12.0 * dso_fixed_mo, 0),
-        baseline_fixed_cost_eur=round(12.0 * (supp_fixed_mo + dso_fixed_mo + meter_fixed_mo), 0),
+        baseline_energy_cost_eur=round(base_p1_sum + base_p4_sum - billed_months_f * supp_fixed_mo, 0),
+        baseline_capacity_cost_eur=round(base_p2_sum - base_pen_sum - billed_months_f * dso_fixed_mo, 0),
+        baseline_fixed_cost_eur=round(billed_months_f * (supp_fixed_mo + dso_fixed_mo + meter_fixed_mo), 0),
         baseline_penalty_cost_eur=round(base_pen_sum, 0),
         baseline_total_opex_eur=round(baseline_total_opex, 0),
         combined_pillar1_supply_eur=round(comb_p1_sum, 0),
         combined_pillar2_dso_eur=round(comb_p2_sum, 0),
         combined_pillar3_metering_eur=round(comb_p3_sum, 0),
         combined_pillar4_taxes_eur=round(comb_p4_sum, 0),
-        combined_grid_energy_cost_eur=round(comb_p1_sum + comb_p4_sum - 12.0 * supp_fixed_mo, 0),
-        combined_grid_capacity_cost_eur=round(comb_p2_sum - comb_pen_sum - 12.0 * dso_fixed_mo, 0),
-        combined_grid_fixed_cost_eur=round(12.0 * (supp_fixed_mo + dso_fixed_mo + meter_fixed_mo), 0),
+        combined_grid_energy_cost_eur=round(comb_p1_sum + comb_p4_sum - billed_months_f * supp_fixed_mo, 0),
+        combined_grid_capacity_cost_eur=round(comb_p2_sum - comb_pen_sum - billed_months_f * dso_fixed_mo, 0),
+        combined_grid_fixed_cost_eur=round(billed_months_f * (supp_fixed_mo + dso_fixed_mo + meter_fixed_mo), 0),
         combined_grid_penalty_cost_eur=round(comb_pen_sum, 0),
         combined_grid_total_eur=round(combined_grid_total, 0),
-        solar_om_eur=round(solar_om_annual, 0),
-        battery_om_eur=round(battery_om_annual, 0),
+        solar_om_eur=round(solar_om_period, 0),
+        battery_om_eur=round(battery_om_period, 0),
         generator_fuel_cost_eur=round(gen_fuel_cost_sum, 0),
         generator_maintenance_cost_eur=round(gen_maint_cost_sum, 0),
         generator_rental_cost_eur=round(gen_rental_cost_sum, 0),
@@ -751,17 +788,17 @@ def evaluate_combined_financials(
         annualized_cost_per_shaved_kw_eur=round(ann_cost_shaved_kw, 1),
         baseline_supply_energy_eur=round(base_supp_energy_sum, 2),
         combined_supply_energy_eur=round(comb_supp_energy_sum, 2),
-        baseline_supply_fixed_eur=round(12.0 * supp_fixed_mo, 2),
-        combined_supply_fixed_eur=round(12.0 * supp_fixed_mo, 2),
-        baseline_dso_fixed_eur=round(12.0 * dso_fixed_mo, 2),
-        combined_dso_fixed_eur=round(12.0 * dso_fixed_mo, 2),
+        baseline_supply_fixed_eur=round(billed_months_f * supp_fixed_mo, 2),
+        combined_supply_fixed_eur=round(billed_months_f * supp_fixed_mo, 2),
+        baseline_dso_fixed_eur=round(billed_months_f * dso_fixed_mo, 2),
+        combined_dso_fixed_eur=round(billed_months_f * dso_fixed_mo, 2),
         baseline_dso_capacity_eur=round(base_dso_cap_sum, 2),
         combined_dso_capacity_eur=round(comb_dso_cap_sum, 2),
         baseline_dso_peak_eur=round(base_dso_peak_sum, 2),
         combined_dso_peak_eur=round(comb_dso_peak_sum, 2),
         baseline_dso_transport_eur=round(base_dso_vol_sum, 2),
         combined_dso_transport_eur=round(comb_dso_vol_sum, 2),
-        baseline_dso_transformer_rent_eur=round(12.0 * trafo_rent_mo, 2),
+        baseline_dso_transformer_rent_eur=round(billed_months_f * trafo_rent_mo, 2),
         combined_dso_transformer_rent_eur=0.0,
         baseline_energy_tax_eur=round(base_tax_kwh_sum, 2),
         combined_energy_tax_eur=round(comb_tax_kwh_sum, 2),
@@ -784,10 +821,10 @@ def evaluate_combined_financials(
         combined_supply_offpeak_nt_eur=round(comb_supp_nt_sum, 2),
         baseline_supply_gvo_eur=round(base_supp_gvo_sum, 2),
         combined_supply_gvo_eur=round(comb_supp_gvo_sum, 2),
-        baseline_dso_connection_eur=round(12.0 * dso_conn_mo, 2),
-        combined_dso_connection_eur=round(12.0 * dso_conn_mo, 2),
-        baseline_dso_transport_fixed_eur=round(12.0 * dso_trans_fix_mo, 2),
-        combined_dso_transport_fixed_eur=round(12.0 * dso_trans_fix_mo, 2),
+        baseline_dso_connection_eur=round(billed_months_f * dso_conn_mo, 2),
+        combined_dso_connection_eur=round(billed_months_f * dso_conn_mo, 2),
+        baseline_dso_transport_fixed_eur=round(billed_months_f * dso_trans_fix_mo, 2),
+        combined_dso_transport_fixed_eur=round(billed_months_f * dso_trans_fix_mo, 2),
         baseline_dso_breach_months=int(base_breach_months),
         combined_dso_breach_months=int(comb_breach_months),
         baseline_energy_tax_gross_eur=round(base_tax_kwh_gross_sum, 2),
@@ -836,10 +873,10 @@ def evaluate_combined_financials(
         combined_dso_shoulder_tou_kwh=round(comb_dso_sh_kwh_sum, 1),
         baseline_dso_regulatory_adj_eur=round(base_dso_reg_sum, 2),
         combined_dso_regulatory_adj_eur=round(comb_dso_reg_sum, 2),
-        baseline_dso_billed_peak_avg_kw=round(base_dso_billed_pk_sum / 12.0, 1),
-        combined_dso_billed_peak_avg_kw=round(comb_dso_billed_pk_sum / 12.0, 1),
-        baseline_dso_billed_cap_avg_kw=round(base_dso_billed_cap_sum / 12.0, 1),
-        combined_dso_billed_cap_avg_kw=round(comb_dso_billed_cap_sum / 12.0, 1),
+        baseline_dso_billed_peak_avg_kw=round(base_dso_billed_pk_sum / billed_months_f, 1),
+        combined_dso_billed_peak_avg_kw=round(comb_dso_billed_pk_sum / billed_months_f, 1),
+        baseline_dso_billed_cap_avg_kw=round(base_dso_billed_cap_sum / billed_months_f, 1),
+        combined_dso_billed_cap_avg_kw=round(comb_dso_billed_cap_sum / billed_months_f, 1),
         solar_pricing_mode=hw_res["solar_pricing_mode"],
         solar_opex_pricing_mode=hw_res["solar_opex_mode"],
         solar_implied_eur_kwp=round(hw_res["solar_implied_kwp"], 2),
@@ -851,6 +888,12 @@ def evaluate_combined_financials(
         generator_pricing_mode=hw_res["generator_pricing_mode"],
         generator_opex_pricing_mode=hw_res["generator_opex_mode"],
         generator_implied_eur_kw=round(hw_res["generator_implied_kw"], 2),
+        recorded_days=round(recorded_days, 2),
+        is_full_year=is_full_year,
+        projection_15y_available=projection_15y_available,
+        is_extrapolated_15y=is_extrapolated_15y,
+        extrapolation_factor=round(float(extrap_factor), 2),
+        billed_months_count=n_billed_months,
     )
 
     sim_res.financial_config = fin_cfg

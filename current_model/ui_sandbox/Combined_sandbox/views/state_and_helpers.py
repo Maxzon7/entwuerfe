@@ -64,7 +64,7 @@ except ImportError:
     from current_model.ui_sandbox.Currentsituation_sandbox.consumption.view import render_tab1_consumption
 
 from .. import combined_sandbox_engine as _engine_mod
-if getattr(_engine_mod, "ENGINE_VERSION", None) != "13.8":
+if getattr(_engine_mod, "ENGINE_VERSION", None) != "13.9":
     for _m in list(sys.modules.keys()):
         if "Combined_sandbox.engine" in _m or "Combined_sandbox.combined_sandbox_engine" in _m:
             del sys.modules[_m]
@@ -92,6 +92,7 @@ from ..combined_sandbox_engine import (
     SystemUtilizationDiagnostics,
     CombinedScenarioSnapshot,
     get_unit_solar_generation_profile,
+    slice_unit_solar_to_timestamps,
     derive_solar_sizing_and_formula,
     compute_standalone_solar_production_summary,
     determine_smart_modular_units,
@@ -305,12 +306,38 @@ def _get_active_load_series() -> Tuple[LoadSeries2025, str]:
     return empty_series, "No Profile Loaded (0 kWh)"
 
 
-def _load_fingerprint(load_series: LoadSeries2025) -> Tuple[int, float, float]:
-    """Returns a fast O(1) tuple fingerprint of the active 35,040-step load profile."""
+def _extract_active_simulation_arrays(
+    load_series: LoadSeries2025,
+) -> Tuple[pd.DatetimeIndex, np.ndarray, np.ndarray, float, bool]:
+    """Extracts the active `(timestamps, power_kw, is_gap, recorded_days, is_full_year)` slice."""
+    n = len(load_series.power_kw)
+    if n == 0:
+        return load_series.timestamps, load_series.power_kw, np.zeros(0, dtype=bool), 365.0, True
+    bounds = getattr(load_series, "active_slice_bounds", (0, n))
+    s_i = max(0, min(n - 1, int(bounds[0])))
+    e_i = max(s_i + 1, min(n, int(bounds[1])))
+    raw_gap = getattr(load_series, "is_gap", None)
+    gap_arr = np.asarray(raw_gap, dtype=bool) if raw_gap is not None and len(raw_gap) == n else np.zeros(n, dtype=bool)
+    rec_days = float(getattr(load_series, "recorded_days", 365.0) or 365.0)
+    is_full = bool(getattr(load_series, "is_full_year", rec_days >= 350.0))
+    return (
+        load_series.timestamps[s_i:e_i],
+        np.asarray(load_series.power_kw[s_i:e_i], dtype=float),
+        gap_arr[s_i:e_i],
+        rec_days,
+        is_full,
+    )
+
+
+def _load_fingerprint(load_series: LoadSeries2025) -> Tuple[int, float, float, float, int]:
+    """Returns a fast O(1) tuple fingerprint of the active load profile & recorded period."""
+    bounds = getattr(load_series, "active_slice_bounds", (0, len(load_series.power_kw)))
     return (
         len(load_series.power_kw),
         round(float(load_series.total_energy_kwh), 2),
         round(float(load_series.peak_demand_kw), 2),
+        round(float(getattr(load_series, "recorded_days", 365.0) or 365.0), 2),
+        int(bounds[0]),
     )
 
 
@@ -390,8 +417,8 @@ def _activate_module_callback(toggle_key: str) -> None:
         cfg: Optional[CombinedSystemConfig] = st.session_state.get("comb_system_cfg")
         dual_bess: Optional[DualBatterySizingResult] = st.session_state.get("comb_cached_dual_bess")
         if cfg is not None and dual_bess is not None and dual_bess.coupled_100_kwh > 0.0:
-            cfg.battery_capacity_kwh = max(10.0, float(dual_bess.coupled_100_kwh))
-            cfg.battery_power_kw = max(5.0, float(dual_bess.coupled_100_kw))
+            cfg.battery_capacity_kwh = max(1.0, float(dual_bess.coupled_100_kwh))
+            cfg.battery_power_kw = max(1.0, float(dual_bess.coupled_100_kw))
             units, unit_kwh = determine_smart_modular_units(cfg.battery_capacity_kwh)
             st.session_state["comb_bess_unit_count"] = units
             st.session_state["comb_bess_unit_kwh"] = unit_kwh
@@ -468,8 +495,8 @@ def _apply_solar_quick_share(share_pct: float) -> None:
 def _apply_bess_quick_size(cap_kwh: float, p_kw: float) -> None:
     """Callback for Battery Dual-Sizing quick buttons (100%, 80%, 50%)."""
     cfg: CombinedSystemConfig = st.session_state["comb_system_cfg"]
-    cfg.battery_capacity_kwh = max(10.0, float(cap_kwh))
-    cfg.battery_power_kw = max(5.0, float(p_kw))
+    cfg.battery_capacity_kwh = max(1.0, float(cap_kwh))
+    cfg.battery_power_kw = max(1.0, float(p_kw))
     units, unit_kwh = determine_smart_modular_units(cfg.battery_capacity_kwh)
     st.session_state["comb_bess_lock_05c"] = False
     st.session_state["comb_bess_lock_05c_box"] = False
