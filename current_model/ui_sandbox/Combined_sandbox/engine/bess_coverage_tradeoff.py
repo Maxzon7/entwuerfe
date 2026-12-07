@@ -138,6 +138,8 @@ def _compute_solar_profile_for_coverage(
         dc_ac_ratio=system_cfg.dc_ac_ratio,
         weather_mode=str(getattr(system_cfg, "solar_weather_mode", "single_year") or "single_year"),
         selected_year=int(getattr(system_cfg, "solar_weather_year", 2025) or 2025),
+        technology_preset=str(getattr(system_cfg, "solar_technology", "TOPCon") or "TOPCon"),
+        temp_coefficient_pct_c=getattr(system_cfg, "solar_temp_coeff_pct_c", None),
     )
     if len(unit_solar_kw) != n_steps:
         reps = int(math.ceil(n_steps / max(1, len(unit_solar_kw))))
@@ -156,6 +158,7 @@ def _compute_solar_profile_for_coverage(
         inverter_ac_limit_kw=system_cfg.inverter_ac_limit_kw,
         inverter_efficiency_pct=system_cfg.inverter_efficiency_pct,
         disable_inverter_limit=bool(getattr(system_cfg, "disable_solar_inverter_limit", False)),
+        panel_count_direct=getattr(system_cfg, "solar_panel_count", None),
     )
     p_solar = unit_solar_kw * deriv.installed_kwp * (deriv.inverter_efficiency_pct / 98.0)
     if deriv.inverter_ac_kw > 0.0:

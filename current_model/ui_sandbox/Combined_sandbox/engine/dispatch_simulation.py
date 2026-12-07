@@ -652,6 +652,8 @@ def simulate_combined_system_dispatch(
     azim = 180.0 if system_cfg.latitude >= 0.0 else 0.0
     w_mode = str(getattr(system_cfg, "solar_weather_mode", "single_year") or "single_year")
     w_year = int(getattr(system_cfg, "solar_weather_year", 2025) or 2025)
+    sol_tech = str(getattr(system_cfg, "solar_technology", "TOPCon") or "TOPCon")
+    sol_temp_coeff = getattr(system_cfg, "solar_temp_coeff_pct_c", None)
     unit_solar_kw, spec_yield, solar_src_label = get_unit_solar_generation_profile(
         latitude=system_cfg.latitude,
         longitude=system_cfg.longitude,
@@ -660,6 +662,8 @@ def simulate_combined_system_dispatch(
         dc_ac_ratio=system_cfg.dc_ac_ratio,
         weather_mode=w_mode,
         selected_year=w_year,
+        technology_preset=sol_tech,
+        temp_coefficient_pct_c=sol_temp_coeff,
     )
     unit_solar_kw = slice_unit_solar_to_timestamps(unit_solar_kw, timestamps, n_steps)
     eff_spec_yield = max(1.0, float(np.sum(unit_solar_kw) * dt)) if (not is_full_year and n_steps > 0) else spec_yield
@@ -677,6 +681,7 @@ def simulate_combined_system_dispatch(
         inverter_efficiency_pct=getattr(system_cfg, "inverter_efficiency_pct", 98.0),
         data_source_label=solar_src_label,
         disable_inverter_limit=bool(getattr(system_cfg, "disable_solar_inverter_limit", False)),
+        panel_count_direct=getattr(system_cfg, "solar_panel_count", None),
     )
 
     if system_cfg.enable_solar and solar_derivation.installed_kwp > 0.0:
@@ -689,6 +694,8 @@ def simulate_combined_system_dispatch(
             dc_ac_ratio=1.0,
             weather_mode=w_mode,
             selected_year=w_year,
+            technology_preset=sol_tech,
+            temp_coefficient_pct_c=sol_temp_coeff,
         )
         unit_potential_kw = slice_unit_solar_to_timestamps(unit_potential_kw, timestamps, n_steps)
         solar_potential_kw = unit_potential_kw * solar_derivation.installed_kwp * eff_scale

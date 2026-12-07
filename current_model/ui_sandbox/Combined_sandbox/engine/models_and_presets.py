@@ -150,9 +150,13 @@ class CombinedSystemConfig:
     elevation_m: float = 2.0
     tilt_deg: float = 30.0
     azimuth_deg: float = 180.0
-    solar_sizing_method: str = "target_share_pct"  # "direct_kwp" or "target_share_pct"
+    solar_sizing_method: str = "target_share_pct"  # "direct_kwp", "target_share_pct", or "panel_count"
     solar_kwp: float = 150.0
+    solar_panel_count: int = 333
     panel_wp: float = 450.0
+    solar_technology: str = "TOPCon"               # Registry key in SOLAR_TECHNOLOGY_SPECS
+    solar_temp_coeff_pct_c: float = -0.29          # Power temperature coefficient (%/degC above 25 degC)
+    solar_annual_deg_pct: float = 0.40             # Linear annual PV degradation (%/year)
     dc_ac_ratio: float = 1.18
     target_consumption_share_pct: float = 60.0
     inverter_ac_limit_kw: float = 0.0              # 0.0 = auto from installed_kwp / dc_ac_ratio; >0 = explicit AC limit
@@ -163,11 +167,13 @@ class CombinedSystemConfig:
 
     # Sub-Tab 3: Battery
     enable_battery: bool = True
+    battery_technology: str = "LFP (Lithium Iron Phosphate)"  # Registry key in BATTERY_TECHNOLOGY_SPECS
     battery_capacity_kwh: float = 300.0
     battery_power_kw: float = 150.0
     min_soc_pct: float = 10.0
     max_soc_pct: float = 95.0
     round_trip_efficiency_pct: float = 90.0
+    battery_annual_deg_pct: float = 1.5
 
     # Sub-Tab 4: Generator
     enable_generator: bool = True

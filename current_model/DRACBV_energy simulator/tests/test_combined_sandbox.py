@@ -1253,7 +1253,7 @@ class TestCombinedSandbox(unittest.TestCase):
 
         self.assertIn('st.form("comb_system_mix_form")', app_src)
         self.assertIn('st.form("comb_rules_form")', app_src)
-        self.assertIn("How Solar Sizing & Weather Data Work", app_src)
+        self.assertIn("How Solar Sizing, Panel Technology & Weather Data Work", app_src)
         self.assertIn("Location Map & Pin Selection", app_src)
         self.assertIn("Latitude (°N)", app_src)
         self.assertIn("Longitude (°E)", app_src)
@@ -3786,6 +3786,8 @@ class TestCombinedSandbox(unittest.TestCase):
             round(float(sys_cfg.dc_ac_ratio), 2),
             str(sys_cfg.solar_weather_mode),
             int(sys_cfg.solar_weather_year),
+            str(sys_cfg.solar_technology),
+            round(float(sys_cfg.solar_temp_coeff_pct_c), 3),
         )
         self.assertIn(sol_key, _ss_mod._UNIT_SOLAR_CACHE)
 
@@ -4212,6 +4214,103 @@ class TestCombinedSandbox(unittest.TestCase):
         # Verify Combined system row in System Comparison table includes both kWh and kW for Battery
         comb_row = sim_pre.summary_table_df.loc[sim_pre.summary_table_df["Component"] == "Combined system"].iloc[0]
         self.assertIn("Battery 16 kWh / 37 kW", str(comb_row["Installed Size"]))
+
+    def test_technology_registry_and_panel_count_sizing(self):
+        """
+        Verifies the generic Solar & Battery technology registry, physical PV temperature
+        coefficient sensitivity, Panel Count (#) sizing mode with 3-way sync, UI explainers,
+        and Streamlit-free AST / line-count isolation.
+        """
+        import ast
+        from current_model.ui_sandbox.Combined_sandbox.combined_sandbox_engine import (
+            CUSTOM_TECH_KEY,
+            SOLAR_TECHNOLOGY_SPECS,
+            BATTERY_TECHNOLOGY_SPECS,
+            get_solar_technology_options,
+            get_solar_technology_spec,
+            get_battery_technology_options,
+            get_battery_technology_spec,
+            build_solar_technology_comparison_df,
+            build_battery_technology_comparison_df,
+            get_unit_solar_generation_profile,
+            derive_solar_sizing_and_formula,
+        )
+        from current_model.ui_sandbox.Combined_sandbox.views.state_and_helpers import compute_synced_solar_triple
+
+        # 1. Pure-Python AST isolation check on engine/technology_registry.py
+        reg_path = os.path.join(
+            os.path.dirname(__file__), "..", "ui_sandbox", "Combined_sandbox", "engine", "technology_registry.py"
+        )
+        with open(reg_path, "r", encoding="utf-8") as f:
+            reg_tree = ast.parse(f.read(), filename=reg_path)
+        for node in ast.walk(reg_tree):
+            if isinstance(node, ast.Import):
+                for alias in node.names:
+                    self.assertNotIn("streamlit", alias.name)
+            elif isinstance(node, ast.ImportFrom) and node.module:
+                self.assertNotIn("streamlit", node.module)
+
+        # 2. Registry lookup & comparison tables
+        self.assertIn("TOPCon", get_solar_technology_options())
+        self.assertIn("PERC", get_solar_technology_options())
+        self.assertIn("Backcontact", get_solar_technology_options())
+        self.assertIn(CUSTOM_TECH_KEY, get_solar_technology_options())
+        self.assertIn("LFP (Lithium Iron Phosphate)", get_battery_technology_options())
+        self.assertIn("NMC (Nickel Manganese Cobalt)", get_battery_technology_options())
+        self.assertIn("Vanadium Redox Flow", get_battery_technology_options())
+        self.assertIn(CUSTOM_TECH_KEY, get_battery_technology_options())
+
+        self.assertEqual(get_solar_technology_spec("UnknownKey").key, "TOPCon")
+        self.assertEqual(get_battery_technology_spec("UnknownKey").key, "LFP (Lithium Iron Phosphate)")
+        self.assertEqual(len(build_solar_technology_comparison_df()), len(SOLAR_TECHNOLOGY_SPECS) - 1)
+        self.assertEqual(len(build_battery_technology_comparison_df()), len(BATTERY_TECHNOLOGY_SPECS) - 1)
+
+        # 3. Physical PV temperature sensitivity: Backcontact (-0.26%/°C) >= PERC (-0.35%/°C) in warm climate
+        _, yield_perc, _ = get_unit_solar_generation_profile(
+            latitude=-33.5133, longitude=-69.2561, tilt_deg=30.0, azimuth_deg=0.0,
+            weather_mode="TMY", technology_preset="PERC", temp_coefficient_pct_c=-0.35,
+        )
+        _, yield_ibc, _ = get_unit_solar_generation_profile(
+            latitude=-33.5133, longitude=-69.2561, tilt_deg=30.0, azimuth_deg=0.0,
+            weather_mode="TMY", technology_preset="Backcontact", temp_coefficient_pct_c=-0.26,
+        )
+        self.assertGreater(yield_ibc, yield_perc)
+
+        # 4. Panel Count (#) sizing mode & 3-way sync
+        deriv_cnt = derive_solar_sizing_and_formula(
+            annual_consumption_kwh=300_000.0,
+            specific_yield_kwh_per_kwp=1200.0,
+            sizing_method="panel_count",
+            direct_kwp=50.0,
+            target_share_pct=20.0,
+            panel_wp=450.0,
+            enable_solar=True,
+            panel_count_direct=200,
+        )
+        self.assertEqual(deriv_cnt.panel_count, 200)
+        self.assertEqual(deriv_cnt.installed_kwp, 90.0)
+        self.assertEqual(deriv_cnt.expected_annual_yield_kwh, 108_000.0)
+        self.assertEqual(deriv_cnt.effective_share_pct, 36.0)
+
+        kwp_s, share_s, cnt_s = compute_synced_solar_triple(
+            sizing_method="panel_count",
+            direct_kwp=50.0,
+            target_share_pct=20.0,
+            panel_count=200,
+            panel_wp=450.0,
+            annual_consumption_kwh=300_000.0,
+            specific_yield_kwh_per_kwp=1200.0,
+        )
+        self.assertEqual((kwp_s, share_s, cnt_s), (90.0, 36.0, 200))
+
+        # 5. UI form, Panel Count mode, Technology selectors & explainers present
+        ui_src = self._read_combined_ui_source()
+        self.assertIn("Panel Count (#)", ui_src)
+        self.assertIn("comb_solar_panel_count_num", ui_src)
+        self.assertIn("comb_solar_tech_select", ui_src)
+        self.assertIn("comb_battery_tech_select", ui_src)
+        self.assertIn("How Solar Sizing, Panel Technology & Weather Data Work", ui_src)
+        self.assertIn("How Battery Technology & Operating Limits Work", ui_src)
 
 
 if __name__ == "__main__":

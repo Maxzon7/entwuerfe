@@ -117,7 +117,11 @@ def build_bundle_physical_sys_tuple(sys_cfg: CombinedSystemConfig) -> Tuple:
         round(float(sys_cfg.azimuth_deg), 2),
         sys_cfg.solar_sizing_method,
         round(float(sys_cfg.solar_kwp), 2),
+        int(getattr(sys_cfg, "solar_panel_count", 333)),
         round(float(sys_cfg.panel_wp), 1),
+        str(getattr(sys_cfg, "solar_technology", "TOPCon")),
+        round(float(getattr(sys_cfg, "solar_temp_coeff_pct_c", -0.29)), 3),
+        round(float(getattr(sys_cfg, "solar_annual_deg_pct", 0.40)), 3),
         round(float(sys_cfg.dc_ac_ratio), 3),
         round(float(sys_cfg.target_consumption_share_pct), 2),
         round(float(sys_cfg.inverter_ac_limit_kw), 2),
@@ -126,11 +130,13 @@ def build_bundle_physical_sys_tuple(sys_cfg: CombinedSystemConfig) -> Tuple:
         str(getattr(sys_cfg, "solar_weather_mode", "single_year")),
         int(getattr(sys_cfg, "solar_weather_year", 2025)),
         bool(sys_cfg.enable_battery),
+        str(getattr(sys_cfg, "battery_technology", "LFP (Lithium Iron Phosphate)")),
         round(float(sys_cfg.battery_capacity_kwh), 2),
         round(float(sys_cfg.battery_power_kw), 2),
         round(float(sys_cfg.min_soc_pct), 2),
         round(float(sys_cfg.max_soc_pct), 2),
         round(float(sys_cfg.round_trip_efficiency_pct), 2),
+        round(float(getattr(sys_cfg, "battery_annual_deg_pct", 1.5)), 3),
         bool(sys_cfg.enable_generator),
         round(float(sys_cfg.generator_rated_kw), 2),
         round(float(sys_cfg.generator_min_load_pct), 2),
@@ -155,6 +161,10 @@ def build_bundle_bess_sizing_fp(
         round(float(sys_cfg.longitude), 4),
         sys_cfg.solar_sizing_method,
         round(float(sys_cfg.solar_kwp), 2),
+        int(getattr(sys_cfg, "solar_panel_count", 333)),
+        round(float(sys_cfg.panel_wp), 1),
+        str(getattr(sys_cfg, "solar_technology", "TOPCon")),
+        round(float(getattr(sys_cfg, "solar_temp_coeff_pct_c", -0.29)), 3),
         round(float(sys_cfg.target_consumption_share_pct), 2),
         round(float(sys_cfg.inverter_ac_limit_kw), 2),
         bool(getattr(sys_cfg, "disable_solar_inverter_limit", False)),
@@ -205,6 +215,10 @@ def build_bundle_gen_sizing_fp(
         round(float(sys_cfg.longitude), 4),
         sys_cfg.solar_sizing_method,
         round(float(sys_cfg.solar_kwp), 2),
+        int(getattr(sys_cfg, "solar_panel_count", 333)),
+        round(float(sys_cfg.panel_wp), 1),
+        str(getattr(sys_cfg, "solar_technology", "TOPCon")),
+        round(float(getattr(sys_cfg, "solar_temp_coeff_pct_c", -0.29)), 3),
         round(float(sys_cfg.target_consumption_share_pct), 2),
         round(float(sys_cfg.inverter_ac_limit_kw), 2),
         bool(getattr(sys_cfg, "disable_solar_inverter_limit", False)),
@@ -236,6 +250,8 @@ def inject_unit_solar_cache_entry(
     unit_profile: np.ndarray,
     spec_yield: float,
     source_label: str,
+    technology_preset: str = "TOPCon",
+    temp_coefficient_pct_c: float = -0.29,
 ) -> None:
     """
     Populates `solar_and_sizing._UNIT_SOLAR_CACHE` with restored 15-min unit solar profile
@@ -246,6 +262,8 @@ def inject_unit_solar_cache_entry(
     w_year = int(selected_year) if w_mode == "single_year" else 0
     arr = np.asarray(unit_profile, dtype=float).copy()
     val = (arr, round(float(spec_yield), 1), str(source_label))
+    tech_key = str(technology_preset or "TOPCon")
+    temp_c = round(float(temp_coefficient_pct_c), 3)
 
     hemisphere_az = 180.0 if float(latitude) >= 0.0 else 0.0
     for az in {round(float(azimuth_deg), 1), round(hemisphere_az, 1)}:
@@ -257,6 +275,8 @@ def inject_unit_solar_cache_entry(
             round(ratio, 2),
             w_mode,
             w_year,
+            tech_key,
+            temp_c,
         )
         _solar_sizing_mod._UNIT_SOLAR_CACHE[key] = val
 
@@ -419,6 +439,8 @@ def build_scenario_bundle_bytes(
         dc_ac_ratio=float(system_cfg.dc_ac_ratio),
         weather_mode=str(getattr(system_cfg, "solar_weather_mode", "single_year")),
         selected_year=int(getattr(system_cfg, "solar_weather_year", 2025)),
+        technology_preset=str(getattr(system_cfg, "solar_technology", "TOPCon") or "TOPCon"),
+        temp_coefficient_pct_c=getattr(system_cfg, "solar_temp_coeff_pct_c", None),
     )
 
     dispatch_fp = (
@@ -716,6 +738,8 @@ def load_scenario_bundle_bytes(raw_bytes: bytes) -> Dict[str, Any]:
                 unit_profile=np.asarray(npz["unit_solar_profile"], dtype=float),
                 spec_yield=float(unit_meta.get("spec_yield", 950.0)),
                 source_label=str(unit_meta.get("source_label", "Restored Cached Solar Data")),
+                technology_preset=str(getattr(system_cfg, "solar_technology", "TOPCon") or "TOPCon"),
+                temp_coefficient_pct_c=float(getattr(system_cfg, "solar_temp_coeff_pct_c", -0.29)),
             )
 
         zero_sim_set = set(caches.get("zero_sim_arrays", []))

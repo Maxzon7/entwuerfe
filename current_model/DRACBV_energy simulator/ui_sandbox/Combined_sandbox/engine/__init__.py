@@ -36,6 +36,19 @@ from .models_and_presets import (
     SystemUtilizationDiagnostics,
     CombinedScenarioSnapshot,
 )
+from .technology_registry import (
+    CUSTOM_TECH_KEY,
+    SolarTechnologySpec,
+    BatteryTechnologySpec,
+    SOLAR_TECHNOLOGY_SPECS,
+    BATTERY_TECHNOLOGY_SPECS,
+    get_solar_technology_options,
+    get_solar_technology_spec,
+    get_battery_technology_options,
+    get_battery_technology_spec,
+    build_solar_technology_comparison_df,
+    build_battery_technology_comparison_df,
+)
 from .solar_and_sizing import (
     get_unit_solar_generation_profile,
     slice_unit_solar_to_timestamps,

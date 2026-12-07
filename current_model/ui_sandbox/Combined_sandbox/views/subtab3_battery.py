@@ -8,6 +8,7 @@ import streamlit as st
 
 from .state_and_helpers import (
     ENGINE_VERSION,
+    CUSTOM_TECH_KEY,
     RULE1_OPTIONS,
     RULE2_OPTIONS,
     RULE3_OPTIONS,
@@ -16,6 +17,9 @@ from .state_and_helpers import (
     InteractionRulesConfig,
     DualBatterySizingResult,
     BatteryCoverageCurveResult,
+    get_battery_technology_options,
+    get_battery_technology_spec,
+    build_battery_technology_comparison_df,
     compute_dual_battery_sizing,
     compute_battery_coverage_curve,
     evaluate_bess_recharge_power_check,
@@ -497,6 +501,10 @@ def render_subtab3_battery(load_series: LoadSeries2025) -> None:
         round(float(cur_sys.longitude), 4),
         cur_sys.solar_sizing_method,
         round(float(cur_sys.solar_kwp), 2),
+        int(getattr(cur_sys, "solar_panel_count", 333)),
+        round(float(cur_sys.panel_wp), 1),
+        str(getattr(cur_sys, "solar_technology", "TOPCon")),
+        round(float(getattr(cur_sys, "solar_temp_coeff_pct_c", -0.29)), 3),
         round(float(cur_sys.target_consumption_share_pct), 2),
         round(float(cur_sys.inverter_ac_limit_kw), 2),
         bool(getattr(cur_sys, "disable_solar_inverter_limit", False)),
@@ -517,21 +525,13 @@ def render_subtab3_battery(load_series: LoadSeries2025) -> None:
         or "comb_cached_dual_bess_pair" not in st.session_state
     ):
         dual_no_gen = compute_dual_battery_sizing(
-            load_kw=act_load,
-            system_cfg=cur_sys,
-            rules_cfg=cur_rules,
-            is_gap=act_gap,
-            include_generator_in_coupled=False,
-            timestamps=act_ts,
+            load_kw=act_load, system_cfg=cur_sys, rules_cfg=cur_rules,
+            is_gap=act_gap, include_generator_in_coupled=False, timestamps=act_ts,
         )
         if cur_sys.enable_generator and cur_sys.generator_rated_kw > 0.0:
             dual_with_gen = compute_dual_battery_sizing(
-                load_kw=act_load,
-                system_cfg=cur_sys,
-                rules_cfg=cur_rules,
-                is_gap=act_gap,
-                include_generator_in_coupled=True,
-                timestamps=act_ts,
+                load_kw=act_load, system_cfg=cur_sys, rules_cfg=cur_rules,
+                is_gap=act_gap, include_generator_in_coupled=True, timestamps=act_ts,
             )
         else:
             dual_with_gen = dual_no_gen
@@ -560,14 +560,32 @@ def render_subtab3_battery(load_series: LoadSeries2025) -> None:
 
     with st.container(border=True):
         st.markdown("##### :material/tune: 2. Battery Size & Settings")
+        bat_tech_options = get_battery_technology_options()
+        cur_bat_tech = str(getattr(cur_sys, "battery_technology", "LFP (Lithium Iron Phosphate)") or "LFP (Lithium Iron Phosphate)")
+        cur_bat_tech_idx = bat_tech_options.index(cur_bat_tech) if cur_bat_tech in bat_tech_options else 0
+        cur_bat_spec = get_battery_technology_spec(cur_bat_tech)
+
         with st.form("comb_battery_form"):
-            lock_05c = st.checkbox(
-                "Lock to Standard 0.5 C (2-Hour Storage: Capacity kWh = 2 × Battery Power kW)",
-                value=st.session_state.get("comb_bess_lock_05c", False),
-                disabled=not is_active,
-                key="comb_bess_lock_05c_box",
-                help="When checked, applying this form automatically sets Battery Power (kW) to half of total kWh. Turned off automatically when you click a Quick-Size button.",
-            )
+            bt_c1, bt_c2 = st.columns([1.15, 1.85])
+            with bt_c1:
+                bat_tech_val = st.selectbox(
+                    "Battery Type",
+                    options=bat_tech_options,
+                    index=cur_bat_tech_idx,
+                    disabled=not is_active,
+                    key="comb_battery_tech_select",
+                    help="Select a generic battery chemistry preset (auto-updates RTE % and SoC limits) or choose Custom.",
+                )
+            with bt_c2:
+                st.write("")
+                lock_05c = st.checkbox(
+                    "Lock to Standard 0.5 C (2-Hour Storage: Capacity kWh = 2 × Battery Power kW)",
+                    value=st.session_state.get("comb_bess_lock_05c", False),
+                    disabled=not is_active,
+                    key="comb_bess_lock_05c_box",
+                    help="When checked, applying this form automatically sets Battery Power (kW) to half of total kWh. Turned off automatically when you click a Quick-Size button.",
+                )
+            st.caption(f"Selected chemistry profile: **{cur_bat_spec.display_name}** — {cur_bat_spec.description}")
             col_b1, col_b2, col_b3 = st.columns(3)
             with col_b1:
                 st.markdown("**Modular Storage Units:**")
@@ -578,26 +596,15 @@ def render_subtab3_battery(load_series: LoadSeries2025) -> None:
                 max_units = max(100000, raw_units * 2)
                 safe_units = min(max_units, max(1, raw_units))
                 unit_count = st.number_input(
-                    "Modular Unit Count",
-                    min_value=1,
-                    max_value=max_units,
-                    value=safe_units,
-                    step=1,
-                    disabled=not is_active,
-                    key="comb_bess_unit_count_num",
+                    "Modular Unit Count", min_value=1, max_value=max_units,
+                    value=safe_units, step=1, disabled=not is_active, key="comb_bess_unit_count_num",
                 )
-
                 raw_unit_kwh = float(st.session_state.get("comb_bess_unit_kwh", def_unit_kwh))
                 max_unit_kwh = max(50000.0, raw_unit_kwh * 2)
                 safe_unit_kwh = min(max_unit_kwh, max(1.0, raw_unit_kwh))
                 cap_per_unit = st.number_input(
-                    "Capacity per Unit (kWh)",
-                    min_value=1.0,
-                    max_value=max_unit_kwh,
-                    value=safe_unit_kwh,
-                    step=10.0,
-                    disabled=not is_active,
-                    key="comb_bess_unit_kwh_num",
+                    "Capacity per Unit (kWh)", min_value=1.0, max_value=max_unit_kwh,
+                    value=safe_unit_kwh, step=10.0, disabled=not is_active, key="comb_bess_unit_kwh_num",
                 )
                 total_kwh_disp = float(unit_count * cap_per_unit)
                 st.caption(f"Configured Gross Nameplate: **{total_kwh_disp:,.1f} kWh**")
@@ -669,33 +676,65 @@ def render_subtab3_battery(load_series: LoadSeries2025) -> None:
             new_kwh = float(unit_count * cap_per_unit)
             new_kw = round(new_kwh / 2.0, 1) if lock_05c else float(bat_kw)
 
-            so_c_changed = (
-                abs(cur_sys.min_soc_pct - float(min_soc_val)) > 1e-4
-                or abs(cur_sys.max_soc_pct - float(max_soc_val)) > 1e-4
-                or abs(cur_sys.round_trip_efficiency_pct - float(rte_val)) > 1e-4
+            # Resolve Battery Type preset vs. manual Custom override
+            chosen_bat_tech = str(bat_tech_val or cur_bat_tech)
+            sliders_unchanged = (
+                abs(cur_sys.min_soc_pct - float(min_soc_val)) < 1e-4
+                and abs(cur_sys.max_soc_pct - float(max_soc_val)) < 1e-4
+                and abs(cur_sys.round_trip_efficiency_pct - float(rte_val)) < 1e-4
             )
+            preset_applied = False
+            if chosen_bat_tech != cur_bat_tech and chosen_bat_tech != CUSTOM_TECH_KEY and sliders_unchanged:
+                b_spec = get_battery_technology_spec(chosen_bat_tech)
+                final_bat_tech = chosen_bat_tech
+                final_rte = float(b_spec.round_trip_efficiency_pct)
+                final_min_soc = float(b_spec.min_soc_pct)
+                final_max_soc = float(b_spec.max_soc_pct)
+                final_deg = float(b_spec.annual_deg_pct)
+                preset_applied = True
+            elif chosen_bat_tech != CUSTOM_TECH_KEY:
+                b_spec = get_battery_technology_spec(chosen_bat_tech)
+                if (
+                    abs(float(rte_val) - float(b_spec.round_trip_efficiency_pct)) > 0.5
+                    or abs(float(min_soc_val) - float(b_spec.min_soc_pct)) > 0.5
+                    or abs(float(max_soc_val) - float(b_spec.max_soc_pct)) > 0.5
+                ):
+                    final_bat_tech = CUSTOM_TECH_KEY
+                    final_deg = float(getattr(cur_sys, "battery_annual_deg_pct", 1.5))
+                else:
+                    final_bat_tech = chosen_bat_tech
+                    final_deg = float(b_spec.annual_deg_pct)
+                final_rte = float(rte_val)
+                final_min_soc = float(min_soc_val)
+                final_max_soc = float(max_soc_val)
+            else:
+                final_bat_tech = CUSTOM_TECH_KEY
+                final_rte = float(rte_val)
+                final_min_soc = float(min_soc_val)
+                final_max_soc = float(max_soc_val)
+                final_deg = float(getattr(cur_sys, "battery_annual_deg_pct", 1.5))
+
+            so_c_changed = (
+                abs(cur_sys.min_soc_pct - final_min_soc) > 1e-4
+                or abs(cur_sys.max_soc_pct - final_max_soc) > 1e-4
+                or abs(cur_sys.round_trip_efficiency_pct - final_rte) > 1e-4
+            )
+            cur_sys.battery_technology = final_bat_tech
+            cur_sys.battery_annual_deg_pct = final_deg
             cur_sys.battery_capacity_kwh = new_kwh
             cur_sys.battery_power_kw = new_kw
-            cur_sys.min_soc_pct = float(min_soc_val)
-            cur_sys.max_soc_pct = float(max_soc_val)
-            cur_sys.round_trip_efficiency_pct = float(rte_val)
+            cur_sys.min_soc_pct = final_min_soc
+            cur_sys.max_soc_pct = final_max_soc
+            cur_sys.round_trip_efficiency_pct = final_rte
             if so_c_changed:
                 dual_no_gen = compute_dual_battery_sizing(
-                    load_kw=act_load,
-                    system_cfg=cur_sys,
-                    rules_cfg=cur_rules,
-                    is_gap=act_gap,
-                    include_generator_in_coupled=False,
-                    timestamps=act_ts,
+                    load_kw=act_load, system_cfg=cur_sys, rules_cfg=cur_rules,
+                    is_gap=act_gap, include_generator_in_coupled=False, timestamps=act_ts,
                 )
                 if cur_sys.enable_generator and cur_sys.generator_rated_kw > 0.0:
                     dual_with_gen = compute_dual_battery_sizing(
-                        load_kw=act_load,
-                        system_cfg=cur_sys,
-                        rules_cfg=cur_rules,
-                        is_gap=act_gap,
-                        include_generator_in_coupled=True,
-                        timestamps=act_ts,
+                        load_kw=act_load, system_cfg=cur_sys, rules_cfg=cur_rules,
+                        is_gap=act_gap, include_generator_in_coupled=True, timestamps=act_ts,
                     )
                 else:
                     dual_with_gen = dual_no_gen
@@ -703,11 +742,33 @@ def render_subtab3_battery(load_series: LoadSeries2025) -> None:
                 dual_bess = dual_with_gen if include_gen else dual_no_gen
                 st.session_state["comb_cached_dual_bess"] = dual_bess
             st.session_state.pop("comb_cached_excel_bytes", None)
+            sync_payload = {}
+            if preset_applied:
+                sync_payload.update({
+                    "comb_battery_rte_slider": int(round(final_rte)),
+                    "comb_battery_min_soc_slider": int(round(final_min_soc)),
+                    "comb_battery_max_soc_slider": int(round(final_max_soc)),
+                })
+            if final_bat_tech != chosen_bat_tech:
+                sync_payload["comb_battery_tech_select"] = final_bat_tech
             if lock_05c and abs(float(bat_kw) - float(new_kw)) > 0.05:
-                st.session_state["comb_pending_bess_widget_sync"] = {
-                    "comb_battery_power_kw_num": float(new_kw),
-                }
+                sync_payload["comb_battery_power_kw_num"] = float(new_kw)
+            if sync_payload:
+                st.session_state["comb_pending_bess_widget_sync"] = sync_payload
                 st.rerun()
+
+        with st.expander("How Battery Technology & Operating Limits Work", expanded=False, icon=":material/help_outline:"):
+            eff_dod_pct = max(0.0, float(cur_sys.max_soc_pct) - float(cur_sys.min_soc_pct))
+            eff_usable_kwh = float(cur_sys.battery_capacity_kwh) * (eff_dod_pct / 100.0)
+            st.markdown(
+                f"""
+**1. How the Active Battery Type Shapes the Simulation (`{cur_sys.battery_technology}`)**  
+- **Usable Energy Window (`SoC Min` to `SoC Max`):** Only the usable window (`{cur_sys.min_soc_pct:.0f}%–{cur_sys.max_soc_pct:.0f}%` = **{eff_dod_pct:.0f}% DoD**, or **{eff_usable_kwh:,.1f} kWh** usable out of `{cur_sys.battery_capacity_kwh:,.1f} kWh` nameplate) participates in peak shaving and solar shifting.  
+- **Symmetric Charge & Discharge Losses (`RTE`):** Round-trip efficiency (`{cur_sys.round_trip_efficiency_pct:.0f}%`) is split equally across charging and discharging (`η_chg = η_dis = sqrt(RTE)`). Lower RTE requires slightly more gross nameplate capacity to cover the same AC peak.  
+- **Power & C-Rate:** Inverter discharge/charge power (`{cur_sys.battery_power_kw:,.1f} kW`) caps every 15-minute interval; selecting **Custom** lets you model any chemistry or operating envelope freely.
+                """.strip()
+            )
+            st.dataframe(build_battery_technology_comparison_df(), use_container_width=True, hide_index=True)
 
     # Block 3: Simultaneous Bottleneck Audit & Physical Constraints
     with st.container(border=True):
@@ -754,17 +815,11 @@ def render_subtab3_battery(load_series: LoadSeries2025) -> None:
                 or not cur_sys.enable_solar
             )
             pass_rech_inv, req_rech_p = evaluate_bess_recharge_power_check(
-                net_load_kw=p_for_rech,
-                grid_limit_kw=float(cur_sys.grid_limit_kw) if cur_sys.enable_grid else 0.0,
-                configured_kwh=cfg_kwh,
-                configured_charge_kw=cfg_kw,
-                required_ideal_gross_kwh=req_kwh,
-                min_soc_pct=float(cur_sys.min_soc_pct),
-                max_soc_pct=float(cur_sys.max_soc_pct),
+                net_load_kw=p_for_rech, grid_limit_kw=float(cur_sys.grid_limit_kw) if cur_sys.enable_grid else 0.0,
+                configured_kwh=cfg_kwh, configured_charge_kw=cfg_kw, required_ideal_gross_kwh=req_kwh,
+                min_soc_pct=float(cur_sys.min_soc_pct), max_soc_pct=float(cur_sys.max_soc_pct),
                 round_trip_efficiency_pct=float(cur_sys.round_trip_efficiency_pct),
-                extra_recharge_kw=extra_rech,
-                allow_grid_recharge=allow_grid_rech_b3,
-                is_gap=act_gap,
+                extra_recharge_kw=extra_rech, allow_grid_recharge=allow_grid_rech_b3, is_gap=act_gap,
             )
         else:
             pass_rech_inv = True
@@ -853,8 +908,7 @@ def render_subtab3_battery(load_series: LoadSeries2025) -> None:
             delta_kw_str = f"+{delta_kw:,.1f} kW" if delta_kw >= 0 else f"{delta_kw:,.1f} kW"
             st.markdown(f"**{icon_p} Inverter Discharge Power**")
             st.metric(
-                label="Configured vs. Required",
-                value=f"{cfg_kw:,.1f} kW",
+                label="Configured vs. Required", value=f"{cfg_kw:,.1f} kW",
                 delta=f"Req: {req_kw:,.1f} kW ({delta_kw_str})",
                 delta_color="normal" if pass_power else "inverse",
                 help="Continuous inverter discharge power required to shave the highest peak overload down to the grid limit.",
@@ -865,8 +919,7 @@ def render_subtab3_battery(load_series: LoadSeries2025) -> None:
             delta_kwh_str = f"+{delta_kwh:,.1f} kWh" if delta_kwh >= 0 else f"{delta_kwh:,.1f} kWh"
             st.markdown(f"**{icon_c} Storage Capacity (Multi-Peak Clusters)**")
             st.metric(
-                label="Configured vs. Required",
-                value=f"{cfg_kwh:,.1f} kWh",
+                label="Configured vs. Required", value=f"{cfg_kwh:,.1f} kWh",
                 delta=f"Req: {req_kwh:,.1f} kWh ({delta_kwh_str})",
                 delta_color="normal" if pass_capacity else "inverse",
                 help="Minimum nameplate storage capacity required across consecutive peak days without sufficient recharge time.",
@@ -882,8 +935,7 @@ def render_subtab3_battery(load_series: LoadSeries2025) -> None:
             delta_rech_str = f"+{delta_rech:,.1f} kW" if delta_rech >= 0 else f"{delta_rech:,.1f} kW"
             st.markdown(f"**{icon_r} Recharge Inverter Power**")
             st.metric(
-                label="Configured vs. Required",
-                value=f"{cfg_kw:,.1f} kW",
+                label="Configured vs. Required", value=f"{cfg_kw:,.1f} kW",
                 delta=f"Req: {req_rech_p:,.1f} kW ({delta_rech_str})",
                 delta_color="normal" if pass_rech_inv else "inverse",
                 help="Inverter recharge power capability to replenish the battery buffer during off-peak periods.",
@@ -891,9 +943,7 @@ def render_subtab3_battery(load_series: LoadSeries2025) -> None:
 
         with st.expander(":material/table_chart: Sizing Comparison Table", expanded=False):
             bottleneck_df = refresh_bottleneck_table_configured_status(
-                dual_bess=dual_bess,
-                configured_kwh=cur_sys.battery_capacity_kwh,
-                configured_kw=cur_sys.battery_power_kw,
-                enable_battery=is_active,
+                dual_bess=dual_bess, configured_kwh=cur_sys.battery_capacity_kwh,
+                configured_kw=cur_sys.battery_power_kw, enable_battery=is_active,
             )
             st.dataframe(bottleneck_df, use_container_width=True, hide_index=True)

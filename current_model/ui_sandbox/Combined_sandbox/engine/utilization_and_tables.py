@@ -70,6 +70,8 @@ def compute_coordinated_mix_sizing(
         dc_ac_ratio=system_cfg.dc_ac_ratio,
         weather_mode=str(getattr(system_cfg, "solar_weather_mode", "single_year") or "single_year"),
         selected_year=int(getattr(system_cfg, "solar_weather_year", 2025) or 2025),
+        technology_preset=str(getattr(system_cfg, "solar_technology", "TOPCon") or "TOPCon"),
+        temp_coefficient_pct_c=getattr(system_cfg, "solar_temp_coeff_pct_c", None),
     )
     if len(unit_solar_kw) != n_steps:
         reps = int(math.ceil(n_steps / max(1, len(unit_solar_kw))))
@@ -749,6 +751,8 @@ def compute_standalone_solar_production_summary(
         dc_ac_ratio=1.0,
         weather_mode=w_mode,
         selected_year=w_year,
+        technology_preset=str(getattr(system_cfg, "solar_technology", "TOPCon") or "TOPCon"),
+        temp_coefficient_pct_c=getattr(system_cfg, "solar_temp_coeff_pct_c", None),
     )
     unit_pot_kw = slice_unit_solar_to_timestamps(unit_pot_kw, timestamps, steps)
 

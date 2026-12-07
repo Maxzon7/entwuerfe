@@ -152,6 +152,15 @@ from ..combined_sandbox_engine import (
     save_bundle_to_library,
     load_bundle_from_library,
     delete_bundle_from_library,
+    CUSTOM_TECH_KEY,
+    SOLAR_TECHNOLOGY_SPECS,
+    BATTERY_TECHNOLOGY_SPECS,
+    get_solar_technology_options,
+    get_solar_technology_spec,
+    get_battery_technology_options,
+    get_battery_technology_spec,
+    build_solar_technology_comparison_df,
+    build_battery_technology_comparison_df,
 )
 from ..combined_charts import (
     DEFAULT_POWERFLOW_COLORS,
@@ -367,7 +376,11 @@ def _physical_sys_tuple(sys_cfg: CombinedSystemConfig) -> Tuple:
         round(float(sys_cfg.azimuth_deg), 2),
         sys_cfg.solar_sizing_method,
         round(float(sys_cfg.solar_kwp), 2),
+        int(getattr(sys_cfg, "solar_panel_count", 333)),
         round(float(sys_cfg.panel_wp), 1),
+        str(getattr(sys_cfg, "solar_technology", "TOPCon")),
+        round(float(getattr(sys_cfg, "solar_temp_coeff_pct_c", -0.29)), 3),
+        round(float(getattr(sys_cfg, "solar_annual_deg_pct", 0.40)), 3),
         round(float(sys_cfg.dc_ac_ratio), 3),
         round(float(sys_cfg.target_consumption_share_pct), 2),
         round(float(sys_cfg.inverter_ac_limit_kw), 2),
@@ -376,11 +389,13 @@ def _physical_sys_tuple(sys_cfg: CombinedSystemConfig) -> Tuple:
         str(getattr(sys_cfg, "solar_weather_mode", "single_year")),
         int(getattr(sys_cfg, "solar_weather_year", 2025)),
         bool(sys_cfg.enable_battery),
+        str(getattr(sys_cfg, "battery_technology", "LFP (Lithium Iron Phosphate)")),
         round(float(sys_cfg.battery_capacity_kwh), 2),
         round(float(sys_cfg.battery_power_kw), 2),
         round(float(sys_cfg.min_soc_pct), 2),
         round(float(sys_cfg.max_soc_pct), 2),
         round(float(sys_cfg.round_trip_efficiency_pct), 2),
+        round(float(getattr(sys_cfg, "battery_annual_deg_pct", 1.5)), 3),
         bool(sys_cfg.enable_generator),
         round(float(sys_cfg.generator_rated_kw), 2),
         round(float(sys_cfg.generator_min_load_pct), 2),
@@ -432,6 +447,45 @@ def _activate_module_callback(toggle_key: str) -> None:
     st.session_state.pop("comb_cached_excel_bytes", None)
 
 
+def compute_synced_solar_triple(
+    sizing_method: str,
+    direct_kwp: float,
+    target_share_pct: float,
+    panel_count: int,
+    panel_wp: float,
+    annual_consumption_kwh: float,
+    specific_yield_kwh_per_kwp: float,
+    inverter_efficiency_pct: float = 98.0,
+) -> Tuple[float, float, int]:
+    """
+    Synchronizes `(solar_kwp, target_share_pct, panel_count)` three-way:
+      - `target_share_pct` -> computes `solar_kwp` and `panel_count`
+      - `panel_count` -> computes `solar_kwp = panel_count * panel_wp / 1000` and `target_share_pct`
+      - `direct_kwp` -> computes `target_share_pct` and `panel_count`
+    """
+    p_wp = max(100.0, float(panel_wp))
+    spec_y = max(100.0, float(specific_yield_kwh_per_kwp))
+    ann_load = max(0.0, float(annual_consumption_kwh))
+    eff_factor = float(np.clip(inverter_efficiency_pct, 80.0, 100.0)) / 98.0
+
+    if sizing_method == "panel_count":
+        cnt = max(1, int(round(panel_count)))
+        kwp = round(max(0.1, (cnt * p_wp) / 1000.0), 1)
+        share = round(min(1000.0, max(0.1, (kwp * spec_y * eff_factor / ann_load) * 100.0)), 1) if ann_load > 0.0 else round(max(0.1, float(target_share_pct)), 1)
+        return kwp, share, cnt
+
+    if sizing_method == "target_share_pct":
+        share = max(0.1, float(target_share_pct))
+        kwp = round(max(1.0, (ann_load * (share / 100.0)) / spec_y), 1) if ann_load > 0.0 else round(max(1.0, float(direct_kwp)), 1)
+        cnt = max(1, int(round((kwp * 1000.0) / p_wp)))
+        return kwp, round(share, 1), cnt
+
+    kwp = round(max(1.0, float(direct_kwp)), 1)
+    share = round(min(1000.0, max(0.1, (kwp * spec_y * eff_factor / ann_load) * 100.0)), 1) if ann_load > 0.0 else round(max(0.1, float(target_share_pct)), 1)
+    cnt = max(1, int(round((kwp * 1000.0) / p_wp)))
+    return kwp, share, cnt
+
+
 def compute_synced_solar_pair(
     sizing_method: str,
     direct_kwp: float,
@@ -445,18 +499,16 @@ def compute_synced_solar_pair(
       - `target_share_pct` -> computes matching `solar_kwp`
       - `direct_kwp` -> computes matching `target_share_pct`
     """
-    spec_y = max(100.0, float(specific_yield_kwh_per_kwp))
-    ann_load = max(0.0, float(annual_consumption_kwh))
-    eff_factor = float(np.clip(inverter_efficiency_pct, 80.0, 100.0)) / 98.0
-    if sizing_method == "target_share_pct":
-        share = max(0.1, float(target_share_pct))
-        kwp = round(max(1.0, (ann_load * (share / 100.0)) / spec_y), 1) if ann_load > 0.0 else round(max(1.0, float(direct_kwp)), 1)
-        return kwp, round(share, 1)
-    kwp = round(max(1.0, float(direct_kwp)), 1)
-    if ann_load > 0.0:
-        share = round(min(1000.0, max(0.1, (kwp * spec_y * eff_factor / ann_load) * 100.0)), 1)
-    else:
-        share = round(max(0.1, float(target_share_pct)), 1)
+    kwp, share, _ = compute_synced_solar_triple(
+        sizing_method=sizing_method,
+        direct_kwp=direct_kwp,
+        target_share_pct=target_share_pct,
+        panel_count=max(1, int(round((float(direct_kwp) * 1000.0) / 450.0))),
+        panel_wp=450.0,
+        annual_consumption_kwh=annual_consumption_kwh,
+        specific_yield_kwh_per_kwp=specific_yield_kwh_per_kwp,
+        inverter_efficiency_pct=inverter_efficiency_pct,
+    )
     return kwp, share
 
 
@@ -478,19 +530,25 @@ def _apply_solar_quick_share(share_pct: float) -> None:
         dc_ac_ratio=float(cfg.dc_ac_ratio),
         weather_mode=str(getattr(cfg, "solar_weather_mode", "single_year")),
         selected_year=int(getattr(cfg, "solar_weather_year", 2025)),
+        technology_preset=str(getattr(cfg, "solar_technology", "TOPCon")),
+        temp_coefficient_pct_c=getattr(cfg, "solar_temp_coeff_pct_c", None),
     )
-    synced_kwp, synced_share = compute_synced_solar_pair(
+    synced_kwp, synced_share, synced_cnt = compute_synced_solar_triple(
         sizing_method="target_share_pct",
         direct_kwp=float(cfg.solar_kwp),
         target_share_pct=float(share_pct),
+        panel_count=int(getattr(cfg, "solar_panel_count", 333)),
+        panel_wp=float(getattr(cfg, "panel_wp", 450.0)),
         annual_consumption_kwh=ann_kwh,
         specific_yield_kwh_per_kwp=spec_yield,
         inverter_efficiency_pct=float(cfg.inverter_efficiency_pct),
     )
     cfg.solar_kwp = float(synced_kwp)
+    cfg.solar_panel_count = int(synced_cnt)
     st.session_state["comb_solar_sizing_radio"] = "% of Annual Consumption"
     st.session_state["comb_solar_target_share_num"] = float(synced_share)
     st.session_state["comb_solar_direct_kwp_num"] = float(synced_kwp)
+    st.session_state["comb_solar_panel_count_num"] = int(synced_cnt)
     st.session_state["comb_solar_inv_ac_limit_num"] = 0.0
     st.session_state.pop("comb_cached_excel_bytes", None)
 

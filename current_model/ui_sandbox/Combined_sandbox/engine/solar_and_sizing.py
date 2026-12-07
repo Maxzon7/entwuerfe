@@ -24,12 +24,9 @@ from .models_and_presets import (
     CombinedSystemConfig, InteractionRulesConfig, SolarDerivationInfo,
     QuickSizingResult, DualBatterySizingResult, DualGeneratorSizingResult,
 )
+from .technology_registry import get_solar_technology_spec
 
-# ======================================================================================
-# 3. Reference Unit Solar Profile Cache & Transparent Solar Sizing Derivation
-# ======================================================================================
-
-_UNIT_SOLAR_CACHE: Dict[Tuple[float, float, float, float, float, str, int], Tuple[np.ndarray, float, str]] = {}
+_UNIT_SOLAR_CACHE: Dict[Tuple[float, float, float, float, float, str, int, str, float], Tuple[np.ndarray, float, str]] = {}
 
 
 def get_unit_solar_generation_profile(
@@ -40,16 +37,22 @@ def get_unit_solar_generation_profile(
     dc_ac_ratio: float = 1.18,
     weather_mode: str = "single_year",
     selected_year: int = 2025,
+    technology_preset: str = "TOPCon",
+    temp_coefficient_pct_c: Optional[float] = None,
 ) -> Tuple[np.ndarray, float, str]:
     """
     Computes (or retrieves from memory cache) a 35,040-step 15-minute AC generation profile
     for a reference 100 kWp array, normalized to 1.0 kWp (`unit_kw_per_kwp`).
     Supports both concrete calendar year data (`weather_mode="single_year"`, default 2025)
-    and long-term Typical Meteorological Year (`weather_mode="TMY"`).
+    and long-term Typical Meteorological Year (`weather_mode="TMY"`), parameterized by
+    panel technology preset and temperature coefficient (%/degC).
     """
     ratio = max(1.0, min(2.0, float(dc_ac_ratio)))
     w_mode = "single_year" if str(weather_mode) == "single_year" else "TMY"
     w_year = int(selected_year) if w_mode == "single_year" else 0
+    tech_key = str(technology_preset or "TOPCon")
+    tech_spec = get_solar_technology_spec(tech_key)
+    temp_coeff = float(temp_coefficient_pct_c) if temp_coefficient_pct_c is not None else float(tech_spec.temp_coeff_pct_c)
     key = (
         round(float(latitude), 3),
         round(float(longitude), 3),
@@ -58,6 +61,8 @@ def get_unit_solar_generation_profile(
         round(ratio, 2),
         w_mode,
         w_year,
+        tech_key,
+        round(temp_coeff, 3),
     )
     if key in _UNIT_SOLAR_CACHE:
         return _UNIT_SOLAR_CACHE[key]
@@ -72,8 +77,9 @@ def get_unit_solar_generation_profile(
     ref_cfg = SolarPVConfig(
         module_count=200,
         module_power_wp=500.0,
-        technology_preset="TOPCon",
-        module_technology="Standard PV",
+        technology_preset=tech_key,
+        module_technology=tech_spec.display_name,
+        temp_coefficient_pct_c=temp_coeff,
         dc_capacity_kwp=100.0,
         inverter_capacity_kw=inv_kw,
         tilt_deg=float(tilt_deg),
@@ -132,6 +138,7 @@ def derive_solar_sizing_and_formula(
     inverter_efficiency_pct: float = 98.0,
     data_source_label: str = "EU PVGIS (ERA5 TMY, 15-min resolution)",
     disable_inverter_limit: bool = False,
+    panel_count_direct: Optional[int] = None,
 ) -> SolarDerivationInfo:
     """
     Computes the installed Solar kWp, panel count, expected annual yield, inverter AC limit,
@@ -177,6 +184,16 @@ def derive_solar_sizing_and_formula(
             f"Calculation: ({ann_load:,.0f} kWh × {share_pct:.0f}%) / "
             f"{spec_yield:,.0f} kWh/kWp = {installed_kwp:,.1f} kWp "
             f"({panel_count:,} panels @ {p_wp:.0f} Wp)"
+        )
+    elif sizing_method == "panel_count":
+        panel_count = max(1, int(round(panel_count_direct if panel_count_direct is not None else (float(direct_kwp) * 1000.0 / p_wp))))
+        installed_kwp = round((panel_count * p_wp) / 1000.0, 1)
+        expected_yield_kwh = round(installed_kwp * spec_yield * (inv_eff / 98.0), 0)
+        eff_share_pct = (expected_yield_kwh / ann_load * 100.0) if ann_load > 0 else 0.0
+        formula_text = (
+            f"Calculation: {panel_count:,} panels × {p_wp:.0f} Wp = {installed_kwp:,.1f} kWp × "
+            f"{spec_yield:,.0f} kWh/kWp = {expected_yield_kwh:,.0f} kWh/year "
+            f"({eff_share_pct:.1f}% of consumption)"
         )
     else:
         installed_kwp = round(max(0.0, float(direct_kwp)), 1)
@@ -542,6 +559,8 @@ def compute_dual_battery_sizing(
             tilt_deg=system_cfg.tilt_deg, azimuth_deg=azim, dc_ac_ratio=system_cfg.dc_ac_ratio,
             weather_mode=str(getattr(system_cfg, "solar_weather_mode", "single_year") or "single_year"),
             selected_year=int(getattr(system_cfg, "solar_weather_year", 2025) or 2025),
+            technology_preset=str(getattr(system_cfg, "solar_technology", "TOPCon") or "TOPCon"),
+            temp_coefficient_pct_c=getattr(system_cfg, "solar_temp_coeff_pct_c", None),
         )
         unit_solar_kw = slice_unit_solar_to_timestamps(unit_solar_kw, timestamps, n_steps)
         eff_spec_yield = max(1.0, float(np.sum(unit_solar_kw) * dt)) if n_steps < 35040 else spec_yield
@@ -554,6 +573,7 @@ def compute_dual_battery_sizing(
             inverter_ac_limit_kw=system_cfg.inverter_ac_limit_kw,
             inverter_efficiency_pct=system_cfg.inverter_efficiency_pct,
             disable_inverter_limit=bool(getattr(system_cfg, "disable_solar_inverter_limit", False)),
+            panel_count_direct=getattr(system_cfg, "solar_panel_count", None),
         )
         p_solar = unit_solar_kw * deriv.installed_kwp * (deriv.inverter_efficiency_pct / 98.0)
         if deriv.inverter_ac_kw > 0.0:
@@ -768,12 +788,8 @@ def compute_dual_generator_sizing(
     cfg_no_gen = replace(system_cfg, enable_generator=False, generator_rated_kw=0.0)
     from .dispatch_simulation import simulate_combined_system_dispatch
     res_no_gen = simulate_combined_system_dispatch(
-        load_kw=p_load,
-        timestamps=timestamps,
-        system_cfg=cfg_no_gen,
-        rules_cfg=rules_cfg,
-        step_hours=step_hours,
-        is_gap=is_gap,
+        load_kw=p_load, timestamps=timestamps, system_cfg=cfg_no_gen,
+        rules_cfg=rules_cfg, step_hours=step_hours, is_gap=is_gap,
     )
     rem_over_kw = float(res_no_gen.kpis.remaining_overload_kw)
     cp_100 = round(math.ceil(rem_over_kw * 10.0) / 10.0, 1) if rem_over_kw > 0.05 else 0.0
@@ -854,11 +870,7 @@ def derive_quick_sizing(
             p_solar = np.tile(p_solar, reps)[:n_steps]
     elif solar_kwp > 0.0 and n_steps > 0:
         unit_profile, _, _ = get_unit_solar_generation_profile(
-            latitude=52.3676,
-            longitude=4.9041,
-            tilt_deg=30.0,
-            azimuth_deg=180.0,
-            dc_ac_ratio=1.18,
+            latitude=52.3676, longitude=4.9041, tilt_deg=30.0, azimuth_deg=180.0, dc_ac_ratio=1.18,
         )
         if len(unit_profile) != n_steps:
             reps = int(math.ceil(n_steps / max(1, len(unit_profile))))
@@ -895,22 +907,12 @@ def derive_quick_sizing(
     allow_grid_rech = (rule3 in ("solar_and_grid", "all_sources")) or (sol_share <= 0.0)
 
     # 4. 35,040-Step Cumulative Deficit Integration (via compiled kernel)
-    avail_rech_qs = (
-        p_surplus + np.maximum(0.0, eff_grid_limit - p_net)
-        if allow_grid_rech
-        else p_surplus
-    )
+    avail_rech_qs = (p_surplus + np.maximum(0.0, eff_grid_limit - p_net)) if allow_grid_rech else p_surplus
     avail_rech_qs[gap_mask] = 0.0
     if rem_peak_overload > 0.0:
         max_cum_deficit, _ = _cluster_deficit_kernel(
-            p_net,
-            avail_rech_qs,
-            eff_grid_limit,
-            eta_dis,
-            eta_chg,
-            float(np.max(avail_rech_qs)) if n_steps > 0 else eff_grid_limit,
-            dt,
-            gap_mask,
+            p_net, avail_rech_qs, eff_grid_limit, eta_dis, eta_chg,
+            float(np.max(avail_rech_qs)) if n_steps > 0 else eff_grid_limit, dt, gap_mask,
         )
     else:
         max_cum_deficit = 0.0
@@ -931,13 +933,8 @@ def derive_quick_sizing(
     gen_kw = round(bess_kw_100 - bat_kw, 1) if (0.0 < bat_share < 100.0) else round(gen_kw_100 * (gen_share / 100.0), 1)
 
     return QuickSizingResult(
-        solar_share_pct=sol_share,
-        battery_share_pct=bat_share,
-        generator_share_pct=gen_share,
-        max_overload_kw=rem_peak_overload,
-        largest_overload_event_kwh=event_kwh,
-        solar_kwp=solar_kwp,
-        battery_power_kw=bat_kw,
-        battery_capacity_kwh=bat_kwh,
+        solar_share_pct=sol_share, battery_share_pct=bat_share, generator_share_pct=gen_share,
+        max_overload_kw=rem_peak_overload, largest_overload_event_kwh=event_kwh,
+        solar_kwp=solar_kwp, battery_power_kw=bat_kw, battery_capacity_kwh=bat_kwh,
         generator_rated_kw=gen_kw,
     )

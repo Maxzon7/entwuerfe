@@ -37,27 +37,13 @@ from .formatting import curr_prefix, fmt_curr, fmt_num
 
 
 _BASELINE_TARIFF_FIELDS: Tuple[str, ...] = (
-    "currency_code",
-    "market_mode",
-    "enable_pillar_1_supplier",
-    "enable_pillar_2_dso",
-    "enable_pillar_3_metering",
-    "enable_pillar_4_taxes",
-    "supplier_energy_price_eur_kwh",
-    "supplier_fixed_fee_eur_month",
-    "supplier_pricing_mode",
-    "supplier_peak_ht_eur_kwh",
-    "supplier_offpeak_nt_eur_kwh",
-    "supplier_gvo_surcharge_eur_kwh",
-    "dso_capacity_fee_eur_kw_month",
-    "dso_peak_demand_fee_eur_kw_month",
-    "dso_connection_fee_eur_month",
-    "dso_fixed_fee_eur_month",
-    "dso_transport_eur_kwh",
-    "dso_enable_three_window_tou",
-    "dso_transport_peak_eur_kwh",
-    "dso_transport_offpeak_eur_kwh",
-    "dso_transport_shoulder_eur_kwh",
+    "currency_code", "market_mode", "enable_pillar_1_supplier", "enable_pillar_2_dso",
+    "enable_pillar_3_metering", "enable_pillar_4_taxes", "supplier_energy_price_eur_kwh",
+    "supplier_fixed_fee_eur_month", "supplier_pricing_mode", "supplier_peak_ht_eur_kwh",
+    "supplier_offpeak_nt_eur_kwh", "supplier_gvo_surcharge_eur_kwh", "dso_capacity_fee_eur_kw_month",
+    "dso_peak_demand_fee_eur_kw_month", "dso_connection_fee_eur_month", "dso_fixed_fee_eur_month",
+    "dso_transport_eur_kwh", "dso_enable_three_window_tou", "dso_transport_peak_eur_kwh",
+    "dso_transport_offpeak_eur_kwh", "dso_transport_shoulder_eur_kwh",
     "grid_overload_penalty_eur_kw",
     "dso_enable_excess_capacity_penalty",
     "dso_adjust_capacity_on_breach",
@@ -362,10 +348,17 @@ def generate_quick_ab_preset_snapshots(
                 dc_ac_ratio=float(base_sys_cfg.dc_ac_ratio),
                 weather_mode=str(getattr(base_sys_cfg, "solar_weather_mode", "single_year")),
                 selected_year=int(getattr(base_sys_cfg, "solar_weather_year", 2025)),
+                technology_preset=str(getattr(base_sys_cfg, "solar_technology", "TOPCon") or "TOPCon"),
+                temp_coefficient_pct_c=getattr(base_sys_cfg, "solar_temp_coeff_pct_c", None),
             )
             eff_factor = float(np.clip(base_sys_cfg.inverter_efficiency_pct, 80.0, 100.0)) / 98.0
+            eff_kwp = (
+                (max(1, int(getattr(base_sys_cfg, "solar_panel_count", 333))) * float(base_sys_cfg.panel_wp) / 1000.0)
+                if base_sys_cfg.solar_sizing_method == "panel_count"
+                else float(base_sys_cfg.solar_kwp)
+            )
             solar_share_pct = (
-                (float(base_sys_cfg.solar_kwp) * max(100.0, spec_y) * eff_factor / max(1.0, ann_kwh)) * 100.0
+                (eff_kwp * max(100.0, spec_y) * eff_factor / max(1.0, ann_kwh)) * 100.0
                 if ann_kwh > 0.0
                 else float(base_sys_cfg.target_consumption_share_pct)
             )
@@ -511,6 +504,7 @@ def build_restore_widget_sync_payload(
         "comb_bess_unit_count_num": int(units),
         "comb_bess_unit_kwh_num": float(unit_kwh),
         "comb_battery_power_kw_num": float(max(1.0, sys_cfg.battery_power_kw)),
+        "comb_battery_tech_select": str(getattr(sys_cfg, "battery_technology", "LFP (Lithium Iron Phosphate)")),
         "comb_battery_rte_slider": int(round(np.clip(sys_cfg.round_trip_efficiency_pct, 70.0, 98.0))),
         "comb_battery_min_soc_slider": int(round(np.clip(sys_cfg.min_soc_pct, 0.0, 40.0))),
         "comb_battery_max_soc_slider": int(round(np.clip(sys_cfg.max_soc_pct, 60.0, 100.0))),
@@ -546,10 +540,14 @@ def build_restore_widget_sync_payload(
         "comb_solar_sizing_radio": (
             "% of Annual Consumption"
             if sys_cfg.solar_sizing_method == "target_share_pct"
-            else "Direct Size (kWp)"
+            else ("Panel Count (#)" if sys_cfg.solar_sizing_method == "panel_count" else "Direct Size (kWp)")
         ),
         "comb_solar_target_share_num": float(np.clip(sys_cfg.target_consumption_share_pct, 0.1, 1000.0)),
-        "comb_solar_direct_kwp_num": float(max(1.0, sys_cfg.solar_kwp)),
+        "comb_solar_direct_kwp_num": float(max(0.1, sys_cfg.solar_kwp)),
+        "comb_solar_panel_count_num": int(max(1, int(getattr(sys_cfg, "solar_panel_count", 333)))),
+        "comb_solar_tech_select": str(getattr(sys_cfg, "solar_technology", "TOPCon")),
+        "comb_solar_panel_wp_num": float(np.clip(float(sys_cfg.panel_wp), 100.0, 1000.0)),
+        "comb_solar_temp_coeff_num": float(np.clip(float(getattr(sys_cfg, "solar_temp_coeff_pct_c", -0.29)), -0.80, 0.0)),
         "comb_solar_disable_inv_limit_chk": bool(getattr(sys_cfg, "disable_solar_inverter_limit", False)),
         "comb_solar_inv_ac_limit_num": float(max(0.0, default_inv_ac)),
         "comb_solar_inv_eff_num": int(round(np.clip(sys_cfg.inverter_efficiency_pct, 85.0, 100.0))),
