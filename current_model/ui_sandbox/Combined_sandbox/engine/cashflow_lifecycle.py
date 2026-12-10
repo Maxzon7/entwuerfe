@@ -119,6 +119,7 @@ def compute_hardware_capex_and_opex(cfg: Any, solar_deriv: Any, fin_cfg: Any) ->
     # Solar CAPEX & O&M
     sol_lump_cap = max(0.0, float(getattr(fin_cfg, "solar_lump_sum_capex_eur", 0.0) or 0.0))
     sol_lump_om = max(0.0, float(getattr(fin_cfg, "solar_lump_sum_om_eur_year", 0.0) or 0.0))
+    sol_ui_mode = getattr(fin_cfg, "solar_pricing_mode_ui", None)
     if not cfg.enable_solar:
         solar_capex = solar_modules_capex = solar_inverter_capex = solar_mounting_capex = 0.0
         solar_pricing_mode = "Inactive"
@@ -127,19 +128,23 @@ def compute_hardware_capex_and_opex(cfg: Any, solar_deriv: Any, fin_cfg: Any) ->
         solar_opex_mode = "Inactive"
     else:
         kwp = float(solar_deriv.installed_kwp)
-        if sol_lump_cap > 0.0:
+        use_sol_lump = (sol_ui_mode == "lump_sum") or (sol_ui_mode is None and sol_lump_cap > 0.0)
+        use_sol_detail = (sol_ui_mode == "detailed") or (
+            sol_ui_mode is None and bool(getattr(fin_cfg, "solar_use_detailed_breakdown", False))
+        )
+        if use_sol_lump and sol_lump_cap > 0.0:
             solar_capex = sol_lump_cap
             solar_modules_capex = solar_capex
             solar_inverter_capex = 0.0
             solar_mounting_capex = 0.0
             solar_pricing_mode = "Lump-Sum Override"
-        elif fin_cfg.solar_capex_eur_kwp is not None:
+        elif sol_ui_mode is None and fin_cfg.solar_capex_eur_kwp is not None:
             solar_capex = kwp * float(fin_cfg.solar_capex_eur_kwp)
             solar_modules_capex = solar_capex
             solar_inverter_capex = 0.0
             solar_mounting_capex = 0.0
             solar_pricing_mode = "Lump-Sum Override"
-        elif bool(getattr(fin_cfg, "solar_use_detailed_breakdown", False)):
+        elif use_sol_detail:
             solar_modules_capex = kwp * 1000.0 * float(fin_cfg.solar_modules_eur_wp)
             solar_inverter_capex = kwp * 1000.0 * float(fin_cfg.solar_inverter_eur_w)
             solar_mounting_capex = kwp * 1000.0 * float(fin_cfg.solar_mounting_eur_wp)
@@ -163,7 +168,7 @@ def compute_hardware_capex_and_opex(cfg: Any, solar_deriv: Any, fin_cfg: Any) ->
             solar_pricing_mode = "Turnkey Unit Rate"
 
         solar_implied_kwp = (solar_capex / kwp) if kwp > 0.01 else 0.0
-        if sol_lump_om > 0.0:
+        if (sol_ui_mode == "lump_sum" or sol_ui_mode is None) and sol_lump_om > 0.0:
             solar_om_annual = sol_lump_om
             solar_opex_mode = "Lump-Sum Override"
         else:
@@ -174,6 +179,7 @@ def compute_hardware_capex_and_opex(cfg: Any, solar_deriv: Any, fin_cfg: Any) ->
     bat_lump_cap = max(0.0, float(getattr(fin_cfg, "battery_lump_sum_capex_eur", 0.0) or 0.0))
     bat_lump_om = max(0.0, float(getattr(fin_cfg, "battery_lump_sum_om_eur_year", 0.0) or 0.0))
     bat_lump_aug = max(0.0, float(getattr(fin_cfg, "battery_augmentation_lump_sum_eur", 0.0) or 0.0))
+    bat_ui_mode = getattr(fin_cfg, "battery_pricing_mode_ui", None)
     if not cfg.enable_battery:
         battery_rack_capex = battery_inv_capex = battery_bop_capex = battery_capex = 0.0
         battery_pricing_mode = "Inactive"
@@ -183,7 +189,8 @@ def compute_hardware_capex_and_opex(cfg: Any, solar_deriv: Any, fin_cfg: Any) ->
         battery_om_annual = 0.0
         battery_opex_mode = "Inactive"
     else:
-        if bat_lump_cap > 0.0:
+        use_bat_lump = (bat_ui_mode == "lump_sum") or (bat_ui_mode is None and bat_lump_cap > 0.0)
+        if use_bat_lump and bat_lump_cap > 0.0:
             battery_capex = bat_lump_cap
             battery_rack_capex = battery_capex
             battery_inv_capex = 0.0
@@ -203,7 +210,7 @@ def compute_hardware_capex_and_opex(cfg: Any, solar_deriv: Any, fin_cfg: Any) ->
             if bat_lump_aug > 0.0:
                 battery_aug_eur = bat_lump_aug
                 battery_repowering_mode = "Lump-Sum Override"
-            elif bat_lump_cap > 0.0:
+            elif use_bat_lump and bat_lump_cap > 0.0:
                 battery_aug_eur = battery_capex * (fin_cfg.battery_augmentation_pct_of_racks / 100.0)
                 battery_repowering_mode = "% of Lump-Sum CAPEX"
             else:
@@ -213,7 +220,7 @@ def compute_hardware_capex_and_opex(cfg: Any, solar_deriv: Any, fin_cfg: Any) ->
             battery_aug_eur = 0.0
             battery_repowering_mode = "Disabled"
 
-        if bat_lump_om > 0.0:
+        if (bat_ui_mode == "lump_sum" or bat_ui_mode is None) and bat_lump_om > 0.0:
             battery_om_annual = bat_lump_om
             battery_opex_mode = "Lump-Sum Override"
         else:
@@ -221,7 +228,12 @@ def compute_hardware_capex_and_opex(cfg: Any, solar_deriv: Any, fin_cfg: Any) ->
             battery_opex_mode = "% of CAPEX"
 
     # Generator CAPEX & Service Override
-    gen_is_purchase = fin_cfg.generator_cost_model == "Purchase (CAPEX)"
+    gen_ui_mode = getattr(fin_cfg, "generator_pricing_mode_ui", None)
+    gen_is_purchase = (
+        (gen_ui_mode in ("purchase", "lump_sum"))
+        if gen_ui_mode is not None
+        else (fin_cfg.generator_cost_model == "Purchase (CAPEX)")
+    )
     gen_lump_cap = max(0.0, float(getattr(fin_cfg, "generator_lump_sum_capex_eur", 0.0) or 0.0))
     gen_lump_svc = max(0.0, float(getattr(fin_cfg, "generator_lump_sum_service_opex_eur_year", 0.0) or 0.0))
     if not cfg.enable_generator:
@@ -230,8 +242,9 @@ def compute_hardware_capex_and_opex(cfg: Any, solar_deriv: Any, fin_cfg: Any) ->
         generator_opex_mode = "Inactive"
         generator_implied_kw = 0.0
     else:
+        use_gen_lump = (gen_ui_mode == "lump_sum") or (gen_ui_mode is None and gen_lump_cap > 0.0)
         if gen_is_purchase:
-            if gen_lump_cap > 0.0:
+            if use_gen_lump and gen_lump_cap > 0.0:
                 generator_capex = gen_lump_cap
                 generator_pricing_mode = "Lump-Sum Override"
             else:
@@ -241,7 +254,10 @@ def compute_hardware_capex_and_opex(cfg: Any, solar_deriv: Any, fin_cfg: Any) ->
             generator_capex = 0.0
             generator_pricing_mode = "Monthly Rental (OPEX)"
         generator_implied_kw = (generator_capex / cfg.generator_rated_kw) if (generator_capex > 0.0 and cfg.generator_rated_kw > 0.0) else 0.0
-        generator_opex_mode = "Lump-Sum Service Override + Fuel" if gen_lump_svc > 0.0 else "Runtime & Fuel"
+        use_gen_lump_svc = (gen_ui_mode == "lump_sum" or gen_ui_mode is None) and gen_lump_svc > 0.0
+        generator_opex_mode = "Lump-Sum Service Override + Fuel" if use_gen_lump_svc else "Runtime & Fuel"
+        if not use_gen_lump_svc:
+            gen_lump_svc = 0.0
 
     return {
         "solar_capex": solar_capex,
@@ -292,15 +308,29 @@ def compute_15y_lifecycle_projection(
     system_degradation_pct_pa: float,
     bill_volume_avoided_y1: Optional[float] = None,
     bill_peak_avoided_y1: Optional[float] = None,
+    horizon_years: int = 15,
+    solar_degradation_pct_pa: Optional[float] = None,
+    battery_degradation_pct_pa: Optional[float] = None,
+    generator_degradation_pct_pa: float = 0.0,
+    solar_vol_share: float = 1.0,
+    gen_fuel_y1: float = 0.0,
+    pv_inv_repl_eur: float = 0.0,
+    pv_inv_repl_yr: int = 12,
+    residual_value_eur: float = 0.0,
 ) -> Dict[str, Any]:
     """
-    Evaluates the 15-year escalated/degraded cashflow schedule, cumulative TCO curves,
-    simple & discounted payback periods, IRR, NPV, system LCOE, solar LCOE, and BCR.
+    Evaluates the N-year (default 15, configurable 5-30) escalated/degraded cashflow schedule,
+    cumulative TCO curves, simple & discounted payback periods, IRR, NPV, system LCOE, solar LCOE, and BCR.
     """
+    n_years = max(5, min(30, int(horizon_years or 15)))
     r_disc = max(0.0, float(discount_rate_pct)) / 100.0
     r_tariff = max(0.0, float(tariff_escalation_pct_pa)) / 100.0
     r_om = max(0.0, float(om_inflation_pct_pa)) / 100.0
     d_sys = max(0.0, float(system_degradation_pct_pa)) / 100.0
+    d_sol = max(0.0, float(solar_degradation_pct_pa)) / 100.0 if solar_degradation_pct_pa is not None else d_sys
+    d_bat = max(0.0, float(battery_degradation_pct_pa)) / 100.0 if battery_degradation_pct_pa is not None else d_sys
+    d_gen = max(0.0, float(generator_degradation_pct_pa)) / 100.0
+    sol_share = float(np.clip(solar_vol_share, 0.0, 1.0))
 
     bill_avoided_y1 = max(0.0, baseline_total_opex - combined_grid_total)
     cashflow_rows: List[dict] = []
@@ -332,6 +362,8 @@ def compute_15y_lifecycle_projection(
     discounted_payback_years: Optional[float] = None
     disc_sys_energy_acc = 0.0
     disc_sys_cost_acc = total_capex
+    disc_gross_benefits_acc = 0.0
+    pv_inv_repl_total = 0.0
 
     use_split_deg = (
         bill_volume_avoided_y1 is not None
@@ -341,28 +373,45 @@ def compute_15y_lifecycle_projection(
     vol_sav_y1 = float(bill_volume_avoided_y1) if use_split_deg else bill_avoided_y1
     pk_sav_y1 = float(bill_peak_avoided_y1) if use_split_deg else 0.0
 
-    for yr in range(1, 16):
+    for yr in range(1, n_years + 1):
         esc_tariff = (1.0 + r_tariff) ** (yr - 1)
         esc_om = (1.0 + r_om) ** (yr - 1)
-        deg_factor = max(0.0, (1.0 - d_sys) ** (yr - 1))
+        deg_sol = max(0.0, (1.0 - d_sol) ** (yr - 1))
+
+        # Cyclic BESS repowering resets SoH to 100% in repowering years (never on final year)
+        is_bess_repower_yr = bool(battery_aug_eur > 0.0 and aug_yr >= 2 and (yr % aug_yr == 0) and yr < n_years)
+        bess_age = ((yr - 1) % aug_yr) if (battery_aug_eur > 0.0 and aug_yr >= 2) else (yr - 1)
+        deg_bat = max(0.0, (1.0 - d_bat) ** bess_age)
+        deg_vol = sol_share * deg_sol + (1.0 - sol_share) * deg_bat
 
         b_bill_yr = baseline_total_opex * esc_tariff
         if use_split_deg:
-            # Volumetric PV & shifted-energy savings degrade with system_degradation_pct_pa;
+            # Volumetric PV & shifted-energy savings degrade with component rates;
             # Peak-shaving & penalty savings remain stable as capacity keeps peaks below limit.
-            avoided_bill_yr = max(0.0, (vol_sav_y1 * deg_factor + pk_sav_y1) * esc_tariff)
+            avoided_bill_yr = max(0.0, (vol_sav_y1 * deg_vol + pk_sav_y1) * esc_tariff)
         else:
-            avoided_bill_yr = bill_avoided_y1 * deg_factor * esc_tariff
+            avoided_bill_yr = bill_avoided_y1 * deg_vol * esc_tariff
         c_grid_yr = max(0.0, b_bill_yr - avoided_bill_yr)
 
-        om_sys_yr = system_om_and_fuel_y1 * esc_om
-        exp_rev_yr = solar_export_rev_y1 * deg_factor * esc_tariff
+        gen_fuel_drift = (
+            gen_fuel_y1 * (((1.0 + d_gen) ** (yr - 1)) - 1.0) * esc_om
+            if (gen_fuel_y1 > 0.0 and d_gen > 0.0)
+            else 0.0
+        )
+        om_sys_yr = system_om_and_fuel_y1 * esc_om + gen_fuel_drift
+        exp_rev_yr = solar_export_rev_y1 * deg_sol * esc_tariff
 
         c_tot_yr = c_grid_yr + om_sys_yr - exp_rev_yr
         savings_yr = b_bill_yr - c_tot_yr
 
-        yr_aug = -battery_aug_eur if (battery_aug_eur > 0.0 and yr == aug_yr) else 0.0
-        net_cf = savings_yr + yr_aug
+        yr_aug = -battery_aug_eur if is_bess_repower_yr else 0.0
+        yr_inv = -pv_inv_repl_eur if (pv_inv_repl_eur > 0.0 and pv_inv_repl_yr >= 2 and yr == pv_inv_repl_yr and yr < n_years) else 0.0
+        if yr_inv < 0.0:
+            pv_inv_repl_total += abs(yr_inv)
+        yr_resid = residual_value_eur if (residual_value_eur > 0.0 and yr == n_years) else 0.0
+        yr_capex_event = yr_aug + yr_inv + yr_resid
+
+        net_cf = savings_yr + yr_capex_event
         net_cfs_for_irr.append(net_cf)
 
         prev_cf = cum_cf
@@ -383,15 +432,16 @@ def compute_15y_lifecycle_projection(
                 discounted_payback_years = round((yr - 1) + max(0.0, min(1.0, fraction)), 1)
 
         tco_base_acc += b_bill_yr
-        tco_comb_acc += (c_tot_yr + abs(yr_aug))
+        tco_comb_acc += (c_tot_yr - yr_capex_event)
 
-        disc_sys_energy_acc += (sys_energy_y1 * deg_factor) / ((1.0 + r_disc) ** yr)
-        disc_sys_cost_acc += (om_sys_yr + abs(yr_aug)) / ((1.0 + r_disc) ** yr)
+        disc_sys_energy_acc += (sys_energy_y1 * deg_vol) / ((1.0 + r_disc) ** yr)
+        disc_sys_cost_acc += (om_sys_yr + abs(yr_aug) + abs(yr_inv) - yr_resid) / ((1.0 + r_disc) ** yr)
+        disc_gross_benefits_acc += (avoided_bill_yr + exp_rev_yr) / ((1.0 + r_disc) ** yr)
 
         cashflow_rows.append({
             "Year": yr,
             "Tariff Escalation Factor": round(esc_tariff, 3),
-            "Investment & Augmentation (€)": round(yr_aug, 0),
+            "Investment & Augmentation (€)": round(yr_capex_event, 0),
             "Current situation Bill (€)": round(b_bill_yr, 0),
             "Combined Grid Bill (€)": round(c_grid_yr, 0),
             "System O&M & Fuel (€)": round(om_sys_yr, 0),
@@ -410,29 +460,20 @@ def compute_15y_lifecycle_projection(
         discounted_payback_years = 0.0 if annual_savings >= 0.0 else None
 
     irr_val = _calculate_irr(net_cfs_for_irr)
-    sys_lcoe = (disc_sys_cost_acc / disc_sys_energy_acc) if disc_sys_energy_acc > 1.0 else 0.0
+    sys_lcoe = (max(0.0, disc_sys_cost_acc) / disc_sys_energy_acc) if disc_sys_energy_acc > 1.0 else 0.0
 
     if enable_solar and solar_total_generation_kwh > 1.0:
         disc_sol_cost = solar_capex
         disc_sol_gen = 0.0
-        for yr in range(1, 16):
-            disc_sol_cost += (solar_om_annual * ((1.0 + r_om) ** (yr - 1))) / ((1.0 + r_disc) ** yr)
-            disc_sol_gen += (solar_total_generation_kwh * max(0.0, (1.0 - d_sys) ** (yr - 1))) / ((1.0 + r_disc) ** yr)
+        for yr in range(1, n_years + 1):
+            sol_inv_yr = pv_inv_repl_eur if (pv_inv_repl_eur > 0.0 and pv_inv_repl_yr >= 2 and yr == pv_inv_repl_yr and yr < n_years) else 0.0
+            disc_sol_cost += (solar_om_annual * ((1.0 + r_om) ** (yr - 1)) + sol_inv_yr) / ((1.0 + r_disc) ** yr)
+            disc_sol_gen += (solar_total_generation_kwh * max(0.0, (1.0 - d_sol) ** (yr - 1))) / ((1.0 + r_disc) ** yr)
         solar_iso_lcoe = disc_sol_cost / max(1.0, disc_sol_gen)
     else:
         solar_iso_lcoe = 0.0
 
-    if use_split_deg:
-        disc_gross_benefits_15y = sum(
-            (max(0.0, (vol_sav_y1 + solar_export_rev_y1) * max(0.0, (1.0 - d_sys) ** (yr - 1)) + pk_sav_y1) * ((1.0 + r_tariff) ** (yr - 1))) / ((1.0 + r_disc) ** yr)
-            for yr in range(1, 16)
-        )
-    else:
-        disc_gross_benefits_15y = sum(
-            ((bill_avoided_y1 + solar_export_rev_y1) * max(0.0, (1.0 - d_sys) ** (yr - 1)) * ((1.0 + r_tariff) ** (yr - 1))) / ((1.0 + r_disc) ** yr)
-            for yr in range(1, 16)
-        )
-    bcr_15y = (disc_gross_benefits_15y / max(1.0, disc_sys_cost_acc)) if disc_sys_cost_acc > 1.0 else 0.0
+    bcr_15y = (disc_gross_benefits_acc / max(1.0, disc_sys_cost_acc)) if disc_sys_cost_acc > 1.0 else 0.0
 
     return {
         "cashflow_rows": cashflow_rows,
@@ -445,6 +486,9 @@ def compute_15y_lifecycle_projection(
         "sys_lcoe": sys_lcoe,
         "solar_iso_lcoe": solar_iso_lcoe,
         "bcr_15y": bcr_15y,
+        "horizon_years": n_years,
+        "pv_inv_repl_total_eur": pv_inv_repl_total,
+        "residual_value_eur": residual_value_eur,
     }
 
 

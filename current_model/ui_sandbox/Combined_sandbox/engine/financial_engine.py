@@ -49,12 +49,19 @@ def evaluate_combined_financials(
     gen_is_purchase = hw_res["gen_is_purchase"]
     generator_capex = hw_res["generator_capex"]
     gross_capex = solar_capex + battery_capex + generator_capex
+    sub_mode = str(getattr(fin_cfg, "subsidy_mode", "none") or "none")
+    if sub_mode == "pct_of_capex":
+        subsidy_credit = gross_capex * (max(0.0, min(100.0, float(getattr(fin_cfg, "subsidy_pct", 0.0) or 0.0))) / 100.0)
+    elif sub_mode == "fixed_amount":
+        subsidy_credit = min(gross_capex, max(0.0, float(getattr(fin_cfg, "subsidy_fixed_eur", 0.0) or 0.0)))
+    else:
+        subsidy_credit = 0.0
     avoided_upgrade_capex = (
         0.0
         if fin_cfg.strict_grid_congestion_mode
         else max(0.0, float(fin_cfg.avoided_grid_upgrade_capex_eur))
     )
-    net_total_capex = max(0.0, gross_capex - avoided_upgrade_capex)
+    net_total_capex = max(0.0, gross_capex - subsidy_credit - avoided_upgrade_capex)
     total_capex = net_total_capex
 
     # 2. Resolve 4-Pillar & Single-Utility Market Structure Rates
@@ -265,6 +272,8 @@ def evaluate_combined_financials(
     bat_peak_sav_sum = 0.0
     bat_grid_chg_cost_sum = 0.0
     gen_peak_sav_sum = 0.0
+    comb_trafo_rent_sum = 0.0
+    has_active_mitigation = bool(cfg.enable_solar or cfg.enable_battery or cfg.enable_generator)
 
     for row_idx, row in mb_df.iterrows():
         m_name = str(row["Month"])
@@ -387,7 +396,8 @@ def evaluate_combined_financials(
             c_cap = c_billed_cap_kw * dso_cap_rate
             c_pk = c_billed_pk_kw * dso_peak_rate
             c_vol = c_vol_pk + c_vol_off + c_vol_sh
-            c_p2 = c_cap + c_pk + dso_fixed_mo + c_vol + c_pen + dso_reg_adj_mo
+            c_trafo_rent_mo = 0.0 if (has_active_mitigation and not comb_is_breach) else trafo_rent_mo
+            c_p2 = c_cap + c_pk + dso_fixed_mo + c_vol + c_trafo_rent_mo + c_pen + dso_reg_adj_mo
         else:
             b_billed_cap_kw = c_billed_cap_kw = 0.0
             b_billed_pk_kw = c_billed_pk_kw = 0.0
@@ -395,6 +405,8 @@ def evaluate_combined_financials(
             b_vol_pk = b_vol_off = b_vol_sh = c_vol_pk = c_vol_off = c_vol_sh = 0.0
             b_pen = b_cap = b_pk = b_vol = b_p2 = 0.0
             c_pen = c_cap = c_pk = c_vol = c_p2 = 0.0
+            c_trafo_rent_mo = 0.0
+        comb_trafo_rent_sum += c_trafo_rent_mo
 
         # Pillar 3: Metering
         b_p3 = meter_fixed_mo if en_p3 else 0.0
@@ -502,7 +514,7 @@ def evaluate_combined_financials(
         gen_rental_cost_sum += c_rent
 
         # Isolated Peak-Shaving Attribution (no double counting between Battery & Generator)
-        m_dso_peak_pen_sav = max(0.0, (b_cap - c_cap) + (b_pk - c_pk) + (b_pen - c_pen) + trafo_rent_mo)
+        m_dso_peak_pen_sav = max(0.0, (b_cap - c_cap) + (b_pk - c_pk) + (b_pen - c_pen) + (trafo_rent_mo - c_trafo_rent_mo))
         b_shv_kw = float(bess_shave_kw_m[m_idx_0]) if cfg.enable_battery else 0.0
         g_shv_kw = float(gen_shave_kw_m[m_idx_0]) if cfg.enable_generator else 0.0
         if b_shv_kw > 0.0 and g_shv_kw > 0.0:
@@ -627,13 +639,55 @@ def evaluate_combined_financials(
     grid_vol_savings = base_vol_portion - comb_vol_portion
     grid_peak_pen_savings = (baseline_total_opex - combined_grid_total) - grid_vol_savings
 
-    # 4. 15-Year Dynamic Lifecycle Cashflow, TCO & NPV Calculation (Full Year >= 350d or Manual Override)
+    # 4. N-Year Dynamic Lifecycle Cashflow, TCO & NPV Calculation (Full Year >= 350d or Manual Override)
+    horizon_years = max(5, min(30, int(getattr(fin_cfg, "analysis_horizon_years", 15) or 15)))
     r_disc = max(0.0, float(fin_cfg.discount_rate_pct)) / 100.0
-    sys_energy_y1 = (
-        float(getattr(kpis, "solar_total_supplied_kwh", 0.0))
-        + float(getattr(kpis, "battery_total_discharged_kwh", 0.0))
-        + float(getattr(kpis, "generator_to_load_kwh", 0.0))
+    use_unified_inf = bool(getattr(fin_cfg, "unified_inflation_mode", False))
+    eff_tariff_esc = (
+        float(getattr(fin_cfg, "general_inflation_pct_pa", 2.0))
+        if use_unified_inf
+        else float(fin_cfg.tariff_escalation_pct_pa)
     )
+    eff_om_inf = (
+        float(getattr(fin_cfg, "general_inflation_pct_pa", 2.0))
+        if use_unified_inf
+        else float(fin_cfg.om_inflation_pct_pa)
+    )
+    sol_deg_pa = float(getattr(cfg, "solar_annual_deg_pct", fin_cfg.system_degradation_pct_pa))
+    bat_deg_pa = float(getattr(cfg, "battery_annual_deg_pct", fin_cfg.system_degradation_pct_pa))
+    gen_deg_pa = float(getattr(cfg, "generator_annual_deg_pct", 0.0))
+
+    # Avoid double-counting PV-via-Battery kWh in System LCOE denominator
+    sol_dir_y1 = float(getattr(kpis, "solar_direct_kwh", 0.0))
+    bat_dis_y1 = float(getattr(kpis, "battery_total_discharged_kwh", 0.0))
+    gen_to_load_y1 = float(getattr(kpis, "generator_to_load_kwh", 0.0))
+    sys_energy_y1 = sol_dir_y1 + bat_dis_y1 + gen_to_load_y1
+    vol_denom = (sol_dir_y1 if cfg.enable_solar else 0.0) + (bat_dis_y1 if cfg.enable_battery else 0.0)
+    sol_vol_share = (sol_dir_y1 / vol_denom) if vol_denom > 1.0 else (1.0 if cfg.enable_solar else 0.0)
+
+    pv_inv_repl_eur = (
+        solar_capex * (max(0.0, float(getattr(fin_cfg, "pv_inverter_replacement_pct", 12.0))) / 100.0)
+        if (cfg.enable_solar and bool(getattr(fin_cfg, "enable_pv_inverter_replacement", False)))
+        else 0.0
+    )
+    pv_inv_repl_yr = int(getattr(fin_cfg, "pv_inverter_replacement_year", 12) or 12)
+
+    residual_value_eur = 0.0
+    if bool(getattr(fin_cfg, "include_residual_value", False)):
+        if cfg.enable_solar and solar_capex > 0.0:
+            sol_life = max(1, int(getattr(fin_cfg, "solar_lifetime_years", 25) or 25))
+            residual_value_eur += max(0.0, (sol_life - horizon_years) / sol_life) * solar_capex
+        if cfg.enable_battery and battery_capex > 0.0:
+            bat_life = max(1, int(getattr(fin_cfg, "battery_lifetime_years", 12) or 12))
+            aug_yr_val = int(fin_cfg.battery_augmentation_year)
+            repowered = bool(battery_aug_eur > 0.0 and aug_yr_val >= 2 and aug_yr_val < horizon_years)
+            bat_end_age = (horizon_years % aug_yr_val) if repowered else horizon_years
+            bat_basis = battery_aug_eur if repowered else battery_capex
+            residual_value_eur += max(0.0, (bat_life - bat_end_age) / bat_life) * bat_basis
+        if cfg.enable_generator and generator_capex > 0.0:
+            gen_life = max(1, int(getattr(fin_cfg, "generator_lifetime_years", 15) or 15))
+            residual_value_eur += max(0.0, (gen_life - horizon_years) / gen_life) * generator_capex
+
     if is_full_year or allow_partial_15y:
         extrap_factor = 1.0 if is_full_year else (365.0 / max(1.0, recorded_days))
         is_extrapolated_15y = not is_full_year
@@ -662,11 +716,20 @@ def evaluate_combined_financials(
             solar_total_generation_kwh=float(getattr(kpis, "solar_total_generation_kwh", 0.0)) * extrap_factor,
             enable_solar=bool(cfg.enable_solar),
             discount_rate_pct=float(fin_cfg.discount_rate_pct),
-            tariff_escalation_pct_pa=float(fin_cfg.tariff_escalation_pct_pa),
-            om_inflation_pct_pa=float(fin_cfg.om_inflation_pct_pa),
+            tariff_escalation_pct_pa=eff_tariff_esc,
+            om_inflation_pct_pa=eff_om_inf,
             system_degradation_pct_pa=float(fin_cfg.system_degradation_pct_pa),
             bill_volume_avoided_y1=grid_vol_savings * extrap_factor,
             bill_peak_avoided_y1=grid_peak_pen_savings * extrap_factor,
+            horizon_years=horizon_years,
+            solar_degradation_pct_pa=sol_deg_pa,
+            battery_degradation_pct_pa=bat_deg_pa,
+            generator_degradation_pct_pa=gen_deg_pa,
+            solar_vol_share=sol_vol_share,
+            gen_fuel_y1=gen_fuel_cost_sum * extrap_factor,
+            pv_inv_repl_eur=pv_inv_repl_eur,
+            pv_inv_repl_yr=pv_inv_repl_yr,
+            residual_value_eur=residual_value_eur,
         )
         cashflow_rows = proj["cashflow_rows"]
         simple_payback_years = proj["simple_payback_years"]
@@ -678,6 +741,7 @@ def evaluate_combined_financials(
         sys_lcoe = proj["sys_lcoe"]
         solar_iso_lcoe = proj["solar_iso_lcoe"]
         bcr_15y = proj["bcr_15y"]
+        pv_inv_repl_total = float(proj.get("pv_inv_repl_total_eur", 0.0))
     else:
         extrap_factor = 1.0
         is_extrapolated_15y = False
@@ -692,6 +756,7 @@ def evaluate_combined_financials(
         sys_lcoe = 0.0
         solar_iso_lcoe = 0.0
         bcr_15y = 0.0
+        pv_inv_repl_total = 0.0
 
     # Unit metrics & sub-ledger savings attribution
     ann_cons = max(1.0, float(kpis.annual_consumption_kwh))
@@ -700,22 +765,25 @@ def evaluate_combined_financials(
     solar_direct_val = float(getattr(kpis, "solar_direct_kwh", 0.0)) * var_grid_rate if cfg.enable_solar else 0.0
     solar_stored_val = float(getattr(kpis, "solar_via_battery_kwh", 0.0)) * var_grid_rate if (cfg.enable_solar and cfg.enable_battery) else 0.0
 
-    # Isolated component metrics
+    # Isolated component metrics (use period-scaled O&M to match partial-year gross values)
     solar_gross_val_y1 = (solar_direct_val + solar_stored_val + solar_export_rev_y1) if cfg.enable_solar else 0.0
-    solar_net_val_y1 = (solar_gross_val_y1 - solar_om_annual) if cfg.enable_solar else 0.0
-    solar_iso_payback = round(solar_capex / solar_net_val_y1, 1) if (cfg.enable_solar and solar_capex > 0.0 and solar_net_val_y1 > 1.0) else (0.0 if (cfg.enable_solar and solar_capex <= 0.0 and solar_net_val_y1 >= 0.0) else None)
+    solar_net_val_y1 = (solar_gross_val_y1 - solar_om_period) if cfg.enable_solar else 0.0
+    solar_net_val_ann = solar_net_val_y1 / max(1e-6, period_frac) if not is_full_year else solar_net_val_y1
+    solar_iso_payback = round(solar_capex / solar_net_val_ann, 1) if (cfg.enable_solar and solar_capex > 0.0 and solar_net_val_ann > 1.0) else (0.0 if (cfg.enable_solar and solar_capex <= 0.0 and solar_net_val_ann >= 0.0) else None)
 
     bat_gross_val_y1 = (bat_peak_sav_sum + solar_stored_val - bat_grid_chg_cost_sum) if cfg.enable_battery else 0.0
-    bat_net_val_y1 = (bat_gross_val_y1 - battery_om_annual) if cfg.enable_battery else 0.0
-    bat_iso_payback = round(battery_capex / bat_net_val_y1, 1) if (cfg.enable_battery and battery_capex > 0.0 and bat_net_val_y1 > 1.0) else (0.0 if (cfg.enable_battery and battery_capex <= 0.0 and bat_net_val_y1 >= 0.0) else None)
+    bat_net_val_y1 = (bat_gross_val_y1 - battery_om_period) if cfg.enable_battery else 0.0
+    bat_net_val_ann = bat_net_val_y1 / max(1e-6, period_frac) if not is_full_year else bat_net_val_y1
+    bat_iso_payback = round(battery_capex / bat_net_val_ann, 1) if (cfg.enable_battery and battery_capex > 0.0 and bat_net_val_ann > 1.0) else (0.0 if (cfg.enable_battery and battery_capex <= 0.0 and bat_net_val_ann >= 0.0) else None)
     bat_dis_kwh_yr = float(getattr(kpis, "battery_total_discharged_kwh", 0.0))
-    bat_annuity = (battery_capex * ((r_disc * ((1.0 + r_disc) ** 15)) / (((1.0 + r_disc) ** 15) - 1.0))) if (r_disc > 0 and battery_capex > 0) else (battery_capex / 15.0)
+    bat_annuity = (battery_capex * ((r_disc * ((1.0 + r_disc) ** horizon_years)) / (((1.0 + r_disc) ** horizon_years) - 1.0))) if (r_disc > 0 and battery_capex > 0) else (battery_capex / float(horizon_years))
     bat_cost_per_kwh = ((bat_annuity + battery_om_annual + bat_grid_chg_cost_sum) / bat_dis_kwh_yr) if (cfg.enable_battery and bat_dis_kwh_yr > 1.0) else 0.0
 
     gen_net_val_y1 = (gen_peak_sav_sum - gen_total_opex) if cfg.enable_generator else 0.0
-    gen_iso_payback = round(generator_capex / gen_net_val_y1, 1) if (cfg.enable_generator and generator_capex > 0.0 and gen_net_val_y1 > 1.0) else (0.0 if (cfg.enable_generator and generator_capex <= 0.0 and gen_net_val_y1 >= 0.0) else None)
+    gen_net_val_ann = gen_net_val_y1 / max(1e-6, period_frac) if not is_full_year else gen_net_val_y1
+    gen_iso_payback = round(generator_capex / gen_net_val_ann, 1) if (cfg.enable_generator and generator_capex > 0.0 and gen_net_val_ann > 1.0) else (0.0 if (cfg.enable_generator and generator_capex <= 0.0 and gen_net_val_ann >= 0.0) else None)
     gen_kwh_yr = float(getattr(kpis, "generator_to_load_kwh", 0.0))
-    gen_annuity = (generator_capex * ((r_disc * ((1.0 + r_disc) ** 15)) / (((1.0 + r_disc) ** 15) - 1.0))) if (r_disc > 0 and generator_capex > 0) else (generator_capex / 15.0)
+    gen_annuity = (generator_capex * ((r_disc * ((1.0 + r_disc) ** horizon_years)) / (((1.0 + r_disc) ** horizon_years) - 1.0))) if (r_disc > 0 and generator_capex > 0) else (generator_capex / float(horizon_years))
     gen_cost_per_kwh = ((gen_annuity + gen_total_opex) / gen_kwh_yr) if (cfg.enable_generator and gen_kwh_yr > 1.0) else 0.0
 
     # Isolated Contract Actor Savings
@@ -731,10 +799,10 @@ def evaluate_combined_financials(
     peak_red = float(getattr(kpis, "peak_reduction_kw", 0.0))
     if peak_red > 0.1:
         if r_disc > 0:
-            annuity_factor = (r_disc * ((1.0 + r_disc) ** 15)) / (((1.0 + r_disc) ** 15) - 1.0)
+            annuity_factor = (r_disc * ((1.0 + r_disc) ** horizon_years)) / (((1.0 + r_disc) ** horizon_years) - 1.0)
             ann_capex = total_capex * annuity_factor
         else:
-            ann_capex = total_capex / 15.0
+            ann_capex = total_capex / float(horizon_years)
         ann_cost_shaved_kw = (ann_capex + system_om_and_fuel_y1) / peak_red
     else:
         ann_cost_shaved_kw = 0.0
@@ -745,8 +813,12 @@ def evaluate_combined_financials(
         battery_augmentation_eur=round(battery_aug_eur, 0),
         generator_capex_eur=round(generator_capex, 0),
         gross_capex_eur=round(gross_capex, 0),
+        subsidy_credit_eur=round(subsidy_credit, 0),
         avoided_grid_upgrade_capex_eur=round(avoided_upgrade_capex, 0),
         total_capex_eur=round(total_capex, 0),
+        pv_inverter_replacement_eur=round(pv_inv_repl_total, 0),
+        residual_value_eur=round(residual_value_eur, 0),
+        analysis_horizon_years=horizon_years,
         baseline_pillar1_supply_eur=round(base_p1_sum, 0),
         baseline_pillar2_dso_eur=round(base_p2_sum, 0),
         baseline_pillar3_metering_eur=round(base_p3_sum, 0),
@@ -799,7 +871,7 @@ def evaluate_combined_financials(
         baseline_dso_transport_eur=round(base_dso_vol_sum, 2),
         combined_dso_transport_eur=round(comb_dso_vol_sum, 2),
         baseline_dso_transformer_rent_eur=round(billed_months_f * trafo_rent_mo, 2),
-        combined_dso_transformer_rent_eur=0.0,
+        combined_dso_transformer_rent_eur=round(comb_trafo_rent_sum, 2),
         baseline_energy_tax_eur=round(base_tax_kwh_sum, 2),
         combined_energy_tax_eur=round(comb_tax_kwh_sum, 2),
         baseline_tax_surcharge_eur=round(base_tax_surcharge_sum, 2),

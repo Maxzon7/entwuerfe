@@ -275,7 +275,7 @@ def create_financial_tco_trajectory_figure(
         paper_bgcolor="rgba(15, 23, 42, 0.0)",
         plot_bgcolor="rgba(15, 23, 42, 0.45)",
         title=dict(
-            text=f"15-Year Amortization & Annual Cashflow Comparison ({curr})",
+            text=f"{int(getattr(fk, 'analysis_horizon_years', max(years) if years else 15))}-Year Amortization & Annual Cashflow Comparison ({curr})",
             font=dict(size=15, color="#F8FAFC"),
             x=0.0,
             y=0.98,

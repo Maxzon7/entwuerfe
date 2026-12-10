@@ -6,6 +6,7 @@ and top-level `render_subtab6_financials` fragment orchestrator.
 import pandas as pd
 import streamlit as st
 
+from ..engine.cashflow_lifecycle import compute_15y_lifecycle_projection
 from .state_and_helpers import (
     fmt_num,
     CombinedSystemConfig,
@@ -43,12 +44,15 @@ from .subtab6_hardware_costs import _render_subtab6_2_hardware_costs
 @st.fragment
 def _render_financial_chart_gallery_fragment(sim_res) -> None:
     """Isolates financial chart perspective switching inside a lightweight fragment."""
+    fk_gal = getattr(sim_res, "financial_kpis", None)
+    h_gal = int(getattr(fk_gal, "analysis_horizon_years", 15) or 15)
+    tco_lbl = f"{h_gal}-Year Cumulative TCO & Break-Even Trajectory"
     with st.container(border=True):
         st.markdown("##### :material/analytics: Financial Charts")
         gallery_choice = st.radio(
             "Visualization Perspective",
             options=[
-                "15-Year Cumulative TCO & Break-Even Trajectory",
+                tco_lbl,
                 "Annual Cost Bridge (Waterfall)",
                 "4-Pillar Annual Cost Comparison",
                 "12-Month Seasonal Cashflow",
@@ -60,8 +64,8 @@ def _render_financial_chart_gallery_fragment(sim_res) -> None:
         )
 
         fig_cache = st.session_state.setdefault("comb_figure_cache", {})
-        fin_fp = build_financial_chart_fp(sim_res)
-        if gallery_choice == "15-Year Cumulative TCO & Break-Even Trajectory":
+        fin_fp = (build_financial_chart_fp(sim_res), h_gal)
+        if gallery_choice == tco_lbl:
             fig_fin = get_or_build_figure(fig_cache, "fin_tco_15y", fin_fp, lambda: create_financial_tco_trajectory_figure(sim_res))
         elif gallery_choice == "Annual Cost Bridge (Waterfall)":
             fig_fin = get_or_build_figure(fig_cache, "fin_waterfall", fin_fp, lambda: create_financial_waterfall_bridge_figure(sim_res))
@@ -84,10 +88,12 @@ def _render_financial_chart_gallery_fragment(sim_res) -> None:
 
 @st.fragment
 def _render_cashflow_table_expander_fragment(sim_res) -> None:
-    """Isolates the 15-year cashflow table behind a lazy expander + toggle to avoid unnecessary renders."""
-    with st.expander(":material/table_chart: 15-Year Cashflow Table", expanded=False):
+    """Isolates the N-year cashflow table behind a lazy expander + toggle to avoid unnecessary renders."""
+    fk_cf = getattr(sim_res, "financial_kpis", None)
+    h_cf = int(getattr(fk_cf, "analysis_horizon_years", 15) or 15)
+    with st.expander(f":material/table_chart: {h_cf}-Year Cashflow Table", expanded=False):
         show_cf_tbl = st.checkbox(
-            "Show 15-Year Table",
+            f"Show {h_cf}-Year Table",
             value=True,
             key="comb_fin_show_15y_ledger_chk",
         )
@@ -198,6 +204,71 @@ def _render_pdf_export_fragment(sim_res) -> None:
                 )
 
 
+@st.fragment
+def _render_sensitivity_matrix_fragment(sim_res, cur_sys: CombinedSystemConfig, cur_fin: CombinedFinancialConfig) -> None:
+    """On-demand 3x3 CAPEX vs. Electricity Price Sensitivity Matrix (NPV & Payback, <20 ms)."""
+    fk = sim_res.financial_kpis
+    if fk is None or not bool(getattr(fk, "projection_15y_available", True)):
+        return
+    curr = _get_curr_code(sim_res)
+    h_yrs = int(getattr(fk, "analysis_horizon_years", 15) or 15)
+
+    with st.expander(f":material/grid_on: 3x3 Sensitivity Matrix ({h_yrs}-Year NPV & Payback: CAPEX vs. Tariff)", expanded=False):
+        if not st.checkbox("Compute 3x3 Sensitivity Matrix", value=False, key="comb_fin_sens_matrix_chk"):
+            st.caption("Enable to evaluate CAPEX (-15% / 0% / +15%) vs. Electricity Tariff (-15% / 0% / +15%) without re-running dispatch.")
+            return
+
+        use_u = bool(getattr(cur_fin, "unified_inflation_mode", False))
+        r_tar = float(getattr(cur_fin, "general_inflation_pct_pa", 2.0)) if use_u else float(cur_fin.tariff_escalation_pct_pa)
+        r_om = float(getattr(cur_fin, "general_inflation_pct_pa", 2.0)) if use_u else float(cur_fin.om_inflation_pct_pa)
+        ext_f = float(getattr(fk, "extrapolation_factor", 1.0) or 1.0)
+        base_opex = float(fk.baseline_total_opex_eur) * ext_f
+        comb_grid = float(fk.combined_grid_total_eur) * ext_f
+        om_fuel = float(fk.system_om_and_fuel_y1_eur) * ext_f
+        exp_rev = float(fk.solar_export_revenue_eur) * ext_f
+        sol_deg = float(getattr(cur_sys, "solar_annual_deg_pct", cur_fin.system_degradation_pct_pa))
+        bat_deg = float(getattr(cur_sys, "battery_annual_deg_pct", cur_fin.system_degradation_pct_pa))
+        gen_deg = float(getattr(cur_sys, "generator_annual_deg_pct", 0.0))
+
+        scales = [0.85, 1.00, 1.15]
+        col_labels = ["Tariff -15%", "Base Tariff (0%)", "Tariff +15%"]
+        row_labels = ["CAPEX -15%", "Base CAPEX (0%)", "CAPEX +15%"]
+        rows = []
+        for c_lbl, c_s in zip(row_labels, scales):
+            row = {"Scenario": c_lbl}
+            for t_lbl, t_s in zip(col_labels, scales):
+                p = compute_15y_lifecycle_projection(
+                    total_capex=float(fk.total_capex_eur) * c_s,
+                    battery_aug_eur=float(fk.battery_augmentation_eur) * c_s,
+                    aug_yr=int(cur_fin.battery_augmentation_year),
+                    baseline_total_opex=base_opex * t_s,
+                    combined_grid_total=comb_grid * t_s,
+                    system_om_and_fuel_y1=om_fuel,
+                    solar_export_rev_y1=exp_rev * t_s,
+                    annual_savings=(base_opex * t_s) - (comb_grid * t_s + om_fuel - exp_rev * t_s),
+                    sys_energy_y1=1.0,
+                    solar_capex=float(fk.solar_capex_eur) * c_s,
+                    solar_om_annual=float(fk.solar_om_eur),
+                    solar_total_generation_kwh=0.0,
+                    enable_solar=bool(cur_sys.enable_solar),
+                    discount_rate_pct=float(cur_fin.discount_rate_pct),
+                    tariff_escalation_pct_pa=r_tar,
+                    om_inflation_pct_pa=r_om,
+                    system_degradation_pct_pa=float(cur_fin.system_degradation_pct_pa),
+                    horizon_years=h_yrs,
+                    solar_degradation_pct_pa=sol_deg,
+                    battery_degradation_pct_pa=bat_deg,
+                    generator_degradation_pct_pa=gen_deg,
+                    pv_inv_repl_eur=float(getattr(fk, "pv_inverter_replacement_eur", 0.0)) * c_s,
+                    pv_inv_repl_yr=int(getattr(cur_fin, "pv_inverter_replacement_year", 12) or 12),
+                    residual_value_eur=float(getattr(fk, "residual_value_eur", 0.0)) * c_s,
+                )
+                pb_s = f"{fmt_num(p['simple_payback_years'], 1)}y" if p["simple_payback_years"] is not None else "N/A"
+                row[t_lbl] = f"NPV {_fmt_curr(p['npv_acc'], curr, signed=True)} | PB {pb_s}"
+            rows.append(row)
+        st.dataframe(pd.DataFrame(rows), use_container_width=True, hide_index=True)
+
+
 def _render_subtab6_3_executive_overview(sim_res, cur_sys: CombinedSystemConfig, cur_fin: CombinedFinancialConfig) -> None:
     """Sub-Tab 6.3: Executive Summary, 15-Year Dynamics, Component Cost Matrix & Financial Charts."""
     fin_kpis_pre = sim_res.financial_kpis
@@ -241,55 +312,148 @@ def _render_subtab6_3_executive_overview(sim_res, cur_sys: CombinedSystemConfig,
             f"Annualized values for the 15-year trajectory are linearly scaled strictly from your recorded {rec_days:.0f}-day dataset and may contain seasonal bias."
         )
 
-    # Long-Term Escalation, Degradation & Discount Rate Form
+    # Long-Term Horizon, Inflation & Lifecycle Form
+    use_split_inf = not bool(getattr(cur_fin, "unified_inflation_mode", True))
+    split_inf_toggle = bool(st.session_state.get("comb_fin_split_inf_toggle", use_split_inf))
+
     with st.form("comb_fin_longterm_form"):
-        st.markdown("##### :material/trending_up: Price Increases & Lifespan")
-        lt1, lt2, lt3, lt4, lt_btn = st.columns([1.0, 1.0, 1.0, 1.0, 1.1])
-        with lt1:
-            tariff_esc = st.number_input(
-                "Tariff Escalation (% p.a.)",
-                min_value=0.0, max_value=15.0, value=float(cur_fin.tariff_escalation_pct_pa), step=0.5,
-                key="comb_fin_tariff_esc",
-                help="Annual electricity & grid tariff inflation.",
+        st.markdown("##### :material/trending_up: Analysis Horizon, Inflation & Lifecycle")
+        if split_inf_toggle:
+            lt1, lt2, lt3, lt4, lt_btn = st.columns([0.9, 1.0, 1.0, 0.9, 1.1])
+            with lt1:
+                horizon_in = st.number_input(
+                    "Horizon (Years)",
+                    min_value=5, max_value=30, value=int(getattr(cur_fin, "analysis_horizon_years", 15) or 15), step=1,
+                    key="comb_fin_horizon_yrs",
+                    help="Project evaluation horizon (5–30 years; default 15).",
+                )
+            with lt2:
+                tariff_esc = st.number_input(
+                    "Tariff Escalation (% p.a.)",
+                    min_value=0.0, max_value=15.0, value=float(cur_fin.tariff_escalation_pct_pa), step=0.5,
+                    key="comb_fin_tariff_esc",
+                    help="Annual electricity & grid tariff inflation.",
+                )
+            with lt3:
+                om_inf = st.number_input(
+                    "O&M Inflation (% p.a.)",
+                    min_value=0.0, max_value=15.0, value=float(cur_fin.om_inflation_pct_pa), step=0.5,
+                    key="comb_fin_om_inf",
+                    help="Annual inflation for hardware maintenance and fuel.",
+                )
+            with lt4:
+                disc_rate = st.number_input(
+                    "Discount Rate (%)",
+                    min_value=0.0, max_value=20.0, value=float(cur_fin.discount_rate_pct), step=0.5,
+                    key="comb_fin_disc_rate",
+                )
+            with lt_btn:
+                st.write("")
+                st.write("")
+                lt_submitted = st.form_submit_button(
+                    "Update Projection",
+                    icon=":material/refresh:",
+                    type="primary",
+                    use_container_width=True,
+                )
+            gen_inf_val = float(getattr(cur_fin, "general_inflation_pct_pa", 2.0))
+        else:
+            lt1, lt2, lt3, lt_btn = st.columns([1.0, 1.1, 1.0, 1.1])
+            with lt1:
+                horizon_in = st.number_input(
+                    "Horizon (Years)",
+                    min_value=5, max_value=30, value=int(getattr(cur_fin, "analysis_horizon_years", 15) or 15), step=1,
+                    key="comb_fin_horizon_yrs",
+                    help="Project evaluation horizon (5–30 years; default 15).",
+                )
+            with lt2:
+                gen_inf_val = st.number_input(
+                    "Inflation (% p.a.)",
+                    min_value=0.0, max_value=15.0, value=float(getattr(cur_fin, "general_inflation_pct_pa", 2.0)), step=0.5,
+                    key="comb_fin_gen_inf",
+                    help="Uniform annual inflation applied to electricity tariffs, grid fees, O&M, and fuel.",
+                )
+            with lt3:
+                disc_rate = st.number_input(
+                    "Discount Rate (%)",
+                    min_value=0.0, max_value=20.0, value=float(cur_fin.discount_rate_pct), step=0.5,
+                    key="comb_fin_disc_rate",
+                )
+            with lt_btn:
+                st.write("")
+                st.write("")
+                lt_submitted = st.form_submit_button(
+                    "Update Projection",
+                    icon=":material/refresh:",
+                    type="primary",
+                    use_container_width=True,
+                )
+            tariff_esc = gen_inf_val
+            om_inf = gen_inf_val
+
+        opt1, opt2, opt3 = st.columns([1.2, 1.2, 1.4])
+        with opt1:
+            inc_resid = st.checkbox(
+                "Include Residual Value at End of Horizon",
+                value=bool(getattr(cur_fin, "include_residual_value", False)),
+                key="comb_fin_inc_resid_chk",
+                help="Linear remaining-life credit in the final year (PV 25y, BESS 12y, Gen 15y) for fair short-horizon comparisons.",
             )
-        with lt2:
-            om_inf = st.number_input(
-                "O&M Inflation (% p.a.)",
-                min_value=0.0, max_value=15.0, value=float(cur_fin.om_inflation_pct_pa), step=0.5,
-                key="comb_fin_om_inf",
-                help="Annual inflation for hardware maintenance and fuel.",
+        with opt2:
+            en_pv_inv_r = st.checkbox(
+                "Plan PV Inverter Replacement",
+                value=bool(getattr(cur_fin, "enable_pv_inverter_replacement", False)),
+                disabled=not cur_sys.enable_solar,
+                key="comb_fin_pv_inv_repl_chk",
+                help="Optional mid-life PV inverter replacement (recommended for horizons > 15 years).",
             )
-        with lt3:
-            sys_deg = st.number_input(
-                "System Degradation (% p.a.)",
-                min_value=0.0, max_value=5.0, value=float(cur_fin.system_degradation_pct_pa), step=0.1, format="%.2f",
-                key="comb_fin_sys_deg",
-                help="Annual volumetric yield degradation for PV energy & export (peak shaving stays stable while capacity holds).",
-            )
-        with lt4:
-            disc_rate = st.number_input(
-                "Discount Rate for NPV (%)",
-                min_value=0.0, max_value=20.0, value=float(cur_fin.discount_rate_pct), step=0.5,
-                key="comb_fin_disc_rate",
-            )
-        with lt_btn:
-            st.write("")
-            st.write("")
-            lt_submitted = st.form_submit_button(
-                "Update Projection",
-                icon=":material/refresh:",
-                type="primary",
-                use_container_width=True,
+        with opt3:
+            pv_inv_yr = st.number_input(
+                "Inverter Replacement Year",
+                min_value=5, max_value=25, value=int(getattr(cur_fin, "pv_inverter_replacement_year", 12) or 12), step=1,
+                disabled=not (cur_sys.enable_solar and en_pv_inv_r),
+                key="comb_fin_pv_inv_repl_yr",
             )
 
     if lt_submitted:
+        cur_fin.analysis_horizon_years = int(horizon_in)
+        cur_fin.unified_inflation_mode = not bool(split_inf_toggle)
+        cur_fin.general_inflation_pct_pa = float(gen_inf_val)
         cur_fin.tariff_escalation_pct_pa = float(tariff_esc)
         cur_fin.om_inflation_pct_pa = float(om_inf)
-        cur_fin.system_degradation_pct_pa = float(sys_deg)
         cur_fin.discount_rate_pct = float(disc_rate)
+        cur_fin.include_residual_value = bool(inc_resid)
+        cur_fin.enable_pv_inverter_replacement = bool(en_pv_inv_r)
+        cur_fin.pv_inverter_replacement_year = int(pv_inv_yr)
+        st.session_state["comb_fin_applied"] = True
         evaluate_combined_financials(sim_res, cur_fin)
         st.session_state.pop("comb_cached_excel_bytes", None)
         st.rerun(scope="fragment")
+
+    split_inf_new = st.toggle(
+        "Separate Electricity Tariff Escalation vs. O&M Inflation",
+        value=use_split_inf,
+        key="comb_fin_split_inf_toggle",
+        help="Off (default) = single uniform Inflation (% p.a.) for tariffs, O&M, and fuel; On = separate rates.",
+    )
+    if split_inf_new != use_split_inf:
+        cur_fin.unified_inflation_mode = not bool(split_inf_new)
+        evaluate_combined_financials(sim_res, cur_fin)
+        st.session_state.pop("comb_cached_excel_bytes", None)
+        st.rerun(scope="fragment")
+
+    # Single-Source-of-Truth Degradation Summary & Nominal/Real Plausibility Check
+    sol_d_txt = f"Solar {float(getattr(cur_sys, 'solar_annual_deg_pct', 0.4)):.2f}%/yr" if cur_sys.enable_solar else "Solar Off"
+    bat_d_txt = f"Battery {float(getattr(cur_sys, 'battery_annual_deg_pct', 1.5)):.2f}%/yr (resets on repowering)" if cur_sys.enable_battery else "Battery Off"
+    gen_d_txt = f"Gen {float(getattr(cur_sys, 'generator_annual_deg_pct', 0.0)):.2f}%/yr" if cur_sys.enable_generator else "Gen Off"
+    st.caption(f":material/verified: **Active Component Aging (from Tabs 2–4):** {sol_d_txt} | {bat_d_txt} | {gen_d_txt}")
+
+    max_inf_active = float(getattr(cur_fin, "general_inflation_pct_pa", 2.0)) if getattr(cur_fin, "unified_inflation_mode", False) else max(float(cur_fin.tariff_escalation_pct_pa), float(cur_fin.om_inflation_pct_pa))
+    if float(cur_fin.discount_rate_pct) <= max_inf_active:
+        st.caption(
+            f":material/info: **Plausibility Note:** Discount rate ({cur_fin.discount_rate_pct:.1f}%) is at or below "
+            f"inflation ({max_inf_active:.1f}%), implying a zero/negative real discount rate — verify NPV sensitivity for long horizons."
+        )
 
     fin_kpis = sim_res.financial_kpis
     curr = _get_curr_code(sim_res)
@@ -343,11 +507,12 @@ def _render_subtab6_3_executive_overview(sim_res, cur_sys: CombinedSystemConfig,
             subtext="Years until CAPEX is paid back",
             status="ok" if fin_kpis.payback_years is not None else "alert",
         )
+    horizon_yrs = int(getattr(fin_kpis, "analysis_horizon_years", 15) or 15)
     with fk4:
         render_kpi_card(
-            title="15-Year Net Profit",
+            title=f"{horizon_yrs}-Year Net Profit",
             value=_fmt_curr(fin_kpis.tco_15y_savings_eur, curr, signed=True),
-            subtext=f"15Y total cost: {_fmt_curr(fin_kpis.tco_15y_combined_eur, curr)} vs. {_fmt_curr(fin_kpis.tco_15y_baseline_eur, curr)} current situation",
+            subtext=f"{horizon_yrs}Y total cost: {_fmt_curr(fin_kpis.tco_15y_combined_eur, curr)} vs. {_fmt_curr(fin_kpis.tco_15y_baseline_eur, curr)} current situation",
             status="ok" if fin_kpis.tco_15y_savings_eur > 0 else "alert",
         )
 
@@ -404,8 +569,8 @@ def _render_subtab6_3_executive_overview(sim_res, cur_sys: CombinedSystemConfig,
         )
         ind_df = pd.DataFrame([
             {"Indicator": "Discounted Payback Period", "Value": disc_pb_str, "Notes": f"Break-even discounted at {fmt_num(cur_fin.discount_rate_pct, 1)}% p.a."},
-            {"Indicator": "15-Year NPV & IRR", "Value": f"{_fmt_curr(fin_kpis.npv_15y_eur, curr, signed=True)} | IRR: {irr_str}", "Notes": f"Discounted net present value at {fmt_num(cur_fin.discount_rate_pct, 1)}%"},
-            {"Indicator": "15-Year Benefit-Cost Ratio (BCR)", "Value": f"{fmt_num(fin_kpis.benefit_cost_ratio_15y, 2)}x", "Notes": "Discounted 15-year savings divided by Net CAPEX"},
+            {"Indicator": f"{horizon_yrs}-Year NPV & IRR", "Value": f"{_fmt_curr(fin_kpis.npv_15y_eur, curr, signed=True)} | IRR: {irr_str}", "Notes": f"Discounted net present value at {fmt_num(cur_fin.discount_rate_pct, 1)}%"},
+            {"Indicator": f"{horizon_yrs}-Year Benefit-Cost Ratio (BCR)", "Value": f"{fmt_num(fin_kpis.benefit_cost_ratio_15y, 2)}x", "Notes": "Discounted gross benefits divided by total lifecycle costs (CAPEX + O&M + Repowering)"},
             {"Indicator": "On-Site Energy Cost vs. Grid", "Value": f"{c_pref}{fmt_num(fin_kpis.system_lcoe_eur_kwh, 3)} / kWh", "Notes": f"Effective grid rate: {c_pref}{fmt_num(fin_kpis.effective_blended_grid_rate_eur_kwh, 3)} / kWh"},
             {"Indicator": "Peak Shaving Cost Efficiency", "Value": f"{_fmt_curr(fin_kpis.annualized_cost_per_shaved_kw_eur, curr)} / kW/yr", "Notes": f"Peak demand reduced by {fmt_num(sim_res.kpis.peak_reduction_kw, 1)} kW"},
             {"Indicator": "DSO Contract Savings (Isolated)", "Value": f"{_fmt_curr(fin_kpis.dso_savings_eur, curr, signed=True)} / yr ({fmt_num(fin_kpis.dso_savings_pct, 1, signed=True)}%)", "Notes": f"New DSO grid bill: {_fmt_curr(fin_kpis.combined_pillar2_dso_eur, curr)}/yr"},
@@ -420,7 +585,10 @@ def _render_subtab6_3_executive_overview(sim_res, cur_sys: CombinedSystemConfig,
     # Interactive Financial Chart Gallery (isolated fragment)
     _render_financial_chart_gallery_fragment(sim_res)
 
-    # Expandable 15-Year Cashflow Table (isolated fragment)
+    # On-demand 3x3 Sensitivity Matrix (isolated fragment)
+    _render_sensitivity_matrix_fragment(sim_res, cur_sys, cur_fin)
+
+    # Expandable N-Year Cashflow Table (isolated fragment)
     _render_cashflow_table_expander_fragment(sim_res)
 
     # On-demand DRACBV Feasibility Study PDF Export (isolated fragment)
@@ -541,18 +709,33 @@ def render_subtab6_financials(sim_res) -> None:
     # Top: Live Master Cost & Savings Equation Bar
     st.markdown(_render_master_cost_equation_bar(sim_res), unsafe_allow_html=True)
 
-    # 3 Structured Financial Inner Sub-Tabs
-    fin_tabs = st.tabs([
-        ":material/receipt_long: 1. Electricity Bill",
-        ":material/precision_manufacturing: 2. Hardware CAPEX & OPEX",
-        ":material/analytics: 3. 15-Year Overview",
-    ])
+    # 3 Structured Financial Inner Views (lazy-switched so only the active view renders)
+    fin_view_opts = [
+        "1. Electricity Bill",
+        "2. Hardware CAPEX & OPEX",
+        "3. Lifecycle Overview",
+    ]
+    if hasattr(st, "segmented_control"):
+        active_fin_view = st.segmented_control(
+            "Financial Section",
+            options=fin_view_opts,
+            default=fin_view_opts[0],
+            label_visibility="collapsed",
+            key="comb_fin_active_section_ctrl",
+        ) or fin_view_opts[0]
+    else:
+        active_fin_view = st.radio(
+            "Financial Section",
+            options=fin_view_opts,
+            index=0,
+            horizontal=True,
+            label_visibility="collapsed",
+            key="comb_fin_active_section_radio",
+        )
 
-    with fin_tabs[0]:
+    if active_fin_view == fin_view_opts[0]:
         _render_subtab6_1_grid_tariffs(sim_res, cur_sys, cur_fin)
-
-    with fin_tabs[1]:
+    elif active_fin_view == fin_view_opts[1]:
         _render_subtab6_2_hardware_costs(sim_res, cur_sys, cur_fin)
-
-    with fin_tabs[2]:
+    else:
         _render_subtab6_3_executive_overview(sim_res, cur_sys, cur_fin)

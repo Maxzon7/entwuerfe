@@ -22,8 +22,15 @@ from current_model.ui_sandbox.Currentsituation_sandbox.engine.consumption_pipeli
     normalize_load_profile_2025,
 )
 from current_model.ui_sandbox.Combined_sandbox.engine.models_and_presets import (
+    CombinedFinancialConfig,
     CombinedSystemConfig,
     InteractionRulesConfig,
+)
+from current_model.ui_sandbox.Combined_sandbox.engine.financial_engine import (
+    evaluate_combined_financials,
+)
+from current_model.ui_sandbox.Combined_sandbox.engine.cashflow_lifecycle import (
+    compute_15y_lifecycle_projection,
 )
 from current_model.ui_sandbox.Combined_sandbox.engine.dispatch_simulation import (
     _execute_coupled_dispatch_arrays,
@@ -227,6 +234,91 @@ class TestCsvPerformanceAndEquivalence(unittest.TestCase):
         res_clean = apply_load_repair_and_extension(series_clean, LoadRepairConfig(gap_method="ignore"))
         self.assertEqual(res_clean.summary["accuracy_assessment"]["confidence_tier"], "Exact (Measured)")
         self.assertEqual(res_clean.summary["accuracy_assessment"]["estimated_energy_uncertainty_pct"], 0.0)
+
+    def test_financial_bugfixes_horizon_degradation_subsidy_and_residual(self):
+        # 1. Build a 365-day synthetic load with peaks above 150 kW (no network calls: enable_solar=False)
+        ts = pd.date_range("2025-01-01 00:00:00", periods=35040, freq="15min")
+        hr = ts.hour.to_numpy(dtype=float)
+        load_kw = np.where((hr >= 10) & (hr < 15), 220.0, 90.0)
+        rules = InteractionRulesConfig()
+
+        # Conditional trafo rent: when no mitigation is active & overload exists, trafo rent is NOT saved
+        cfg_none = CombinedSystemConfig(
+            enable_grid=True, grid_limit_kw=150.0,
+            enable_solar=False, enable_battery=False, enable_generator=False,
+            enable_financials=True,
+        )
+        sim_none = simulate_combined_system_dispatch(load_kw, ts, cfg_none, rules)
+        fin_trafo = CombinedFinancialConfig(avoided_transformer_rent_eur_month=500.0)
+        evaluate_combined_financials(sim_none, fin_trafo)
+        self.assertAlmostEqual(
+            sim_none.financial_kpis.combined_dso_transformer_rent_eur,
+            sim_none.financial_kpis.baseline_dso_transformer_rent_eur,
+            places=1,
+        )
+
+        # When battery eliminates overload, trafo rent IS credited (0 in combined)
+        cfg_bess = CombinedSystemConfig(
+            enable_grid=True, grid_limit_kw=150.0,
+            enable_solar=False, enable_battery=True, enable_generator=False,
+            battery_capacity_kwh=600.0, battery_power_kw=120.0,
+            battery_annual_deg_pct=2.0,
+            enable_financials=True,
+        )
+        sim_bess = simulate_combined_system_dispatch(load_kw, ts, cfg_bess, rules)
+        evaluate_combined_financials(sim_bess, fin_trafo)
+        self.assertEqual(sim_bess.financial_kpis.combined_dso_transformer_rent_eur, 0.0)
+
+        # 2. Flexible 25-year horizon with cyclic repowering at year 10 & 20, subsidy, residual value & unified inflation
+        fin_25y = CombinedFinancialConfig(
+            analysis_horizon_years=25,
+            unified_inflation_mode=True,
+            general_inflation_pct_pa=2.0,
+            enable_battery_augmentation=True,
+            battery_augmentation_year=10,
+            subsidy_mode="pct_of_capex",
+            subsidy_pct=20.0,
+            include_residual_value=True,
+        )
+        evaluate_combined_financials(sim_bess, fin_25y)
+        fk25 = sim_bess.financial_kpis
+        self.assertEqual(fk25.analysis_horizon_years, 25)
+        self.assertEqual(len(sim_bess.cashflow_15y_df), 26)  # Year 0..25
+        self.assertGreater(fk25.subsidy_credit_eur, 0.0)
+        self.assertAlmostEqual(fk25.total_capex_eur, round(fk25.gross_capex_eur * 0.80, 0), delta=2.0)
+        self.assertGreater(fk25.residual_value_eur, 0.0)
+        # Cyclic repowering fires in year 10 and year 20
+        cf_df = sim_bess.cashflow_15y_df
+        self.assertLess(float(cf_df.loc[cf_df["Year"] == 10, "Investment & Augmentation (€)"].iloc[0]), 0.0)
+        self.assertLess(float(cf_df.loc[cf_df["Year"] == 20, "Investment & Augmentation (€)"].iloc[0]), 0.0)
+        self.assertGreater(float(cf_df.loc[cf_df["Year"] == 25, "Investment & Augmentation (€)"].iloc[0]), 0.0)
+
+        # 3. Per-component degradation affects projection (higher degradation -> lower NPV)
+        p_low = compute_15y_lifecycle_projection(
+            total_capex=100000.0, battery_aug_eur=0.0, aug_yr=11,
+            baseline_total_opex=50000.0, combined_grid_total=30000.0,
+            system_om_and_fuel_y1=2000.0, solar_export_rev_y1=1000.0,
+            annual_savings=19000.0, sys_energy_y1=100000.0,
+            solar_capex=100000.0, solar_om_annual=1500.0,
+            solar_total_generation_kwh=100000.0, enable_solar=True,
+            discount_rate_pct=6.0, tariff_escalation_pct_pa=2.0,
+            om_inflation_pct_pa=2.0, system_degradation_pct_pa=0.4,
+            solar_degradation_pct_pa=0.35, battery_degradation_pct_pa=1.5,
+            horizon_years=20,
+        )
+        p_high = compute_15y_lifecycle_projection(
+            total_capex=100000.0, battery_aug_eur=0.0, aug_yr=11,
+            baseline_total_opex=50000.0, combined_grid_total=30000.0,
+            system_om_and_fuel_y1=2000.0, solar_export_rev_y1=1000.0,
+            annual_savings=19000.0, sys_energy_y1=100000.0,
+            solar_capex=100000.0, solar_om_annual=1500.0,
+            solar_total_generation_kwh=100000.0, enable_solar=True,
+            discount_rate_pct=6.0, tariff_escalation_pct_pa=2.0,
+            om_inflation_pct_pa=2.0, system_degradation_pct_pa=0.4,
+            solar_degradation_pct_pa=1.50, battery_degradation_pct_pa=1.5,
+            horizon_years=20,
+        )
+        self.assertGreater(p_low["npv_acc"], p_high["npv_acc"])
 
 
 if __name__ == "__main__":

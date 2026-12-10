@@ -183,6 +183,7 @@ class CombinedSystemConfig:
     gen_slope_per_kwh: float = 0.24
     gen_intercept_per_kw_rated: float = 0.04
     gen_min_runtime_minutes: int = 30
+    generator_annual_deg_pct: float = 0.0          # Annual fuel-rate drift (%/year, default 0%)
 
 
 @dataclass
@@ -290,15 +291,35 @@ class CombinedFinancialConfig:
     generator_maintenance_eur_per_hour: float = 4.50
     generator_lump_sum_service_opex_eur_year: float = 0.0
 
-    # Lifecycle Discount Rate
-    discount_rate_pct: float = 6.0
+    # Block B: Solar Pricing Mode UI (None = legacy >0 auto-detect)
+    solar_pricing_mode_ui: Optional[str] = None    # None | "turnkey" | "detailed" | "lump_sum"
+    battery_pricing_mode_ui: Optional[str] = None  # None | "unit_rates" | "lump_sum"
+    generator_pricing_mode_ui: Optional[str] = None  # None | "purchase" | "rental" | "lump_sum"
 
-    # Long-Term Escalation, Degradation & Feed-in Assumptions (v13.7)
+    # Lifecycle Discount Rate & Flexible Horizon
+    discount_rate_pct: float = 6.0
+    analysis_horizon_years: int = 15               # 5 to 30 years (default 15)
+    enable_pv_inverter_replacement: bool = False
+    pv_inverter_replacement_year: int = 12
+    pv_inverter_replacement_pct: float = 12.0
+
+    # Long-Term Escalation, Degradation & Feed-in Assumptions
+    unified_inflation_mode: bool = True
+    general_inflation_pct_pa: float = 2.0
     tariff_escalation_pct_pa: float = 2.5
     om_inflation_pct_pa: float = 2.0
     solar_export_feed_in_eur_kwh: float = 0.05
     system_degradation_pct_pa: float = 0.4
     allow_partial_year_15y_extrapolation: bool = False
+
+    # Subsidies / Tax Incentives (e.g. EIA / KIA / ISDE) & Residual Value
+    subsidy_mode: str = "none"                     # "none" | "pct_of_capex" | "fixed_amount"
+    subsidy_pct: float = 0.0
+    subsidy_fixed_eur: float = 0.0
+    include_residual_value: bool = False
+    solar_lifetime_years: int = 25
+    battery_lifetime_years: int = 12
+    generator_lifetime_years: int = 15
 
     @property
     def effective_solar_capex_eur_kwp(self) -> float:
@@ -318,8 +339,12 @@ class CombinedFinancialKPIs:
     battery_augmentation_eur: float = 0.0
     generator_capex_eur: float = 0.0
     gross_capex_eur: float = 0.0
+    subsidy_credit_eur: float = 0.0
     avoided_grid_upgrade_capex_eur: float = 0.0
     total_capex_eur: float = 0.0
+    pv_inverter_replacement_eur: float = 0.0
+    residual_value_eur: float = 0.0
+    analysis_horizon_years: int = 15
 
     # Baseline (Current situation) 4-Pillar Annual Costs
     baseline_pillar1_supply_eur: float = 0.0

@@ -268,7 +268,7 @@ def render_subtab4_generator(load_series: LoadSeries2025) -> None:
     with st.container(border=True):
         st.markdown("##### :material/tune: 3. Generator Size & Settings")
         with st.form("comb_generator_form"):
-            gc1, gc2, gc3 = st.columns(3)
+            gc1, gc2, gc3, gc4 = st.columns(4)
             with gc1:
                 raw_gen_kw = float(cur_sys.generator_rated_kw)
                 max_gen_kw = max(100000.0, raw_gen_kw * 2)
@@ -304,6 +304,18 @@ def render_subtab4_generator(load_series: LoadSeries2025) -> None:
                     key="comb_generator_min_load_num",
                     help="Prevents engine damage from light-load operation by enforcing minimum loading.",
                 )
+            with gc4:
+                gen_deg_val = st.number_input(
+                    "Fuel Drift (%/yr)",
+                    min_value=0.0,
+                    max_value=5.0,
+                    value=float(getattr(cur_sys, "generator_annual_deg_pct", 0.0)),
+                    step=0.1,
+                    format="%.2f",
+                    disabled=not is_active,
+                    key="comb_generator_annual_deg_num",
+                    help="Optional annual increase in fuel consumption rate due to engine aging (default 0.0%/yr for peaking standby).",
+                )
 
             st.write("")
             gen_submitted = st.form_submit_button(
@@ -317,6 +329,7 @@ def render_subtab4_generator(load_series: LoadSeries2025) -> None:
         if gen_submitted:
             cur_sys.generator_rated_kw = float(gen_kw_val)
             cur_sys.generator_min_load_pct = float(gen_min_pct_val)
+            cur_sys.generator_annual_deg_pct = float(gen_deg_val)
             cur_sys.fuel_type = str(fuel_type_val)
             f_spec = FUEL_SPECS.get(cur_sys.fuel_type, FUEL_SPECS["Diesel"])
             cur_sys.gen_slope_per_kwh = float(f_spec["slope_per_kwh"])

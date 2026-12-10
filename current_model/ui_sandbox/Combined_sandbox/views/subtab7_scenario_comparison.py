@@ -139,10 +139,11 @@ def _render_scenario_scorecard_column(slot_id: str, snap: CombinedScenarioSnapsh
                     status="ok" if fk.payback_years is not None else "alert",
                 )
             with f4:
+                h_yrs = int(getattr(fk, "analysis_horizon_years", 15) or 15)
                 render_kpi_card(
-                    title="15-Year Net Profit",
+                    title=f"{h_yrs}-Year Net Profit",
                     value=format_currency_value(fk.tco_15y_savings_eur, curr, signed=True),
-                    subtext=f"15Y total cost: {format_currency_value(fk.tco_15y_combined_eur, curr)}",
+                    subtext=f"{h_yrs}Y total cost: {format_currency_value(fk.tco_15y_combined_eur, curr)}",
                     status="ok" if fk.tco_15y_savings_eur > 0 else "alert",
                 )
 
@@ -224,6 +225,14 @@ def _render_executive_winner_and_kpis(
             curr_a = str(snap_a.financial_config.currency_code or "EUR")
             curr_b = str(snap_b.financial_config.currency_code or "EUR")
             fk_a, fk_b = snap_a.financial_kpis, snap_b.financial_kpis
+            hz_a = int(getattr(fk_a, "analysis_horizon_years", 15) or 15)
+            hz_b = int(getattr(fk_b, "analysis_horizon_years", 15) or 15)
+            if hz_a != hz_b:
+                st.warning(
+                    f":material/warning: **Analysis Horizon Mismatch:** Scenario A uses **{hz_a} years** while "
+                    f"Scenario B uses **{hz_b} years**. Re-save both scenarios with the same horizon in Tab 6.3 "
+                    "for apples-to-apples TCO and NPV comparison."
+                )
             if curr_a == curr_b:
                 tco_winner = snap_a if fk_a.tco_15y_combined_eur <= fk_b.tco_15y_combined_eur else snap_b
                 capex_winner = snap_a if fk_a.total_capex_eur <= fk_b.total_capex_eur else snap_b
