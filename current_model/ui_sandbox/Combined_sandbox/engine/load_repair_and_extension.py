@@ -105,6 +105,7 @@ class LoadRepairConfig:
 
     gap_method: str = "ignore"
     treat_zero_drops_as_gaps: bool = False
+    allow_long_gaps: bool = False
     extension_method: str = "none"
     monthly_bill_kwh: Optional[Dict[int, float]] = None
 
@@ -165,20 +166,19 @@ def _compute_slot_medians(
     if not np.any(valid_pos):
         return np.zeros((7, STEPS_PER_DAY), dtype=float), 0.0
     pos_med = float(np.median(power_kw[valid_pos]))
-    dow = timestamps.dayofweek.to_numpy(dtype=np.intp)
-    sod = (timestamps.hour.to_numpy(dtype=np.intp) * 4) + (timestamps.minute.to_numpy(dtype=np.intp) // 15)
+    dow = timestamps.dayofweek.to_numpy(dtype=np.intp)[valid_pos]
+    sod = ((timestamps.hour.to_numpy(dtype=np.intp) * 4) + (timestamps.minute.to_numpy(dtype=np.intp) // 15))[valid_pos]
+    vals = power_kw[valid_pos]
+
+    df_slots = pd.DataFrame({"dow": dow, "sod": sod, "p": vals})
+    dow_meds = df_slots.groupby("dow")["p"].median()
+    slot_meds = df_slots.groupby(["dow", "sod"])["p"].median()
+
     slot_table = np.full((7, STEPS_PER_DAY), pos_med, dtype=float)
-    for d in range(7):
-        d_mask = valid_pos & (dow == d)
-        if not np.any(d_mask):
-            continue
-        d_med = float(np.median(power_kw[d_mask]))
-        for s in range(STEPS_PER_DAY):
-            ds_mask = d_mask & (sod == s)
-            if np.any(ds_mask):
-                slot_table[d, s] = float(np.median(power_kw[ds_mask]))
-            else:
-                slot_table[d, s] = d_med
+    for d_idx, d_val in dow_meds.items():
+        slot_table[int(d_idx), :] = float(d_val)
+    for (d_idx, s_idx), s_val in slot_meds.items():
+        slot_table[int(d_idx), int(s_idx)] = float(s_val)
     return slot_table, pos_med
 
 
@@ -700,27 +700,43 @@ def apply_load_repair_and_extension(
             work_power[drop.start_idx : drop.end_idx] = 0.0
             prov[drop.start_idx : drop.end_idx] = PROV_GAP_UNFILLED
 
+    pre_gap_mask = work_gap.copy()
+    stitch_max_gap_days = 366.0 if bool(cfg.allow_long_gaps) else 21.0
+
     # 1. Gap Imputation inside active_slice_bounds
     gap_method = str(cfg.gap_method or "ignore")
     if gap_method == "linear_micro":
         _impute_linear_micro_gaps(work_power, work_gap, prov, (s_b, e_b), max_steps=8)
     elif gap_method == "stitch":
         _, skipped_long = _impute_bidirectional_stitching(
-            ts, work_power, work_gap, prov, (s_b, e_b), max_gap_days=21.0
+            ts, work_power, work_gap, prov, (s_b, e_b), max_gap_days=stitch_max_gap_days
         )
         if skipped_long > 0:
             warnings.append(
-                f"{skipped_long} gap(s) > 21 days were left unfilled by stitching."
+                f"{skipped_long} gap(s) > 21 days were left unfilled by stitching. "
+                "Enable long-gap stitching in Load Data Quality if you want to bridge them."
             )
     elif gap_method == "auto_hybrid":
         _impute_linear_micro_gaps(work_power, work_gap, prov, (s_b, e_b), max_steps=8)
         _, skipped_long = _impute_bidirectional_stitching(
-            ts, work_power, work_gap, prov, (s_b, e_b), max_gap_days=21.0
+            ts, work_power, work_gap, prov, (s_b, e_b), max_gap_days=stitch_max_gap_days
         )
         if skipped_long > 0:
             warnings.append(
-                f"{skipped_long} gap(s) > 21 days were left unfilled by Auto-Hybrid."
+                f"{skipped_long} gap(s) > 21 days were left unfilled by Auto-Hybrid. "
+                "Enable long-gap stitching in Load Data Quality if you want to bridge them."
             )
+
+    filled_interior_runs = _find_contiguous_runs(pre_gap_mask[s_b:e_b] & (~work_gap[s_b:e_b]))
+    max_filled_gap_days = max(
+        ((re_r - rs_r) * STEP_HOURS / 24.0 for rs_r, re_r in filled_interior_runs),
+        default=0.0,
+    )
+    if max_filled_gap_days > 21.0:
+        warnings.append(
+            f"Long-gap stitching active (largest bridged gap: {max_filled_gap_days:.1f} days). "
+            "Weekly rhythm is preserved across boundaries, but seasonal weather shifts are not captured."
+        )
 
     # 2. Optional Short-Profile Year Extension
     ext_method = str(cfg.extension_method or "none")
@@ -773,10 +789,20 @@ def apply_load_repair_and_extension(
     else:
         short_tag = "Raw"
 
+    accuracy_assessment = _evaluate_repair_accuracy(
+        diag=diag,
+        synthetic_share_pct=synthetic_share,
+        max_filled_gap_days=max_filled_gap_days,
+        ext_method=ext_method,
+        calibrated_months=calibrated_months,
+        allow_long_gaps=bool(cfg.allow_long_gaps),
+    )
+
     summary: Dict[str, Any] = {
         "gap_method": gap_method,
         "gap_method_label": gap_label,
         "treat_zero_drops_as_gaps": bool(cfg.treat_zero_drops_as_gaps),
+        "allow_long_gaps": bool(cfg.allow_long_gaps),
         "extension_method": ext_method,
         "extension_method_label": ext_label,
         "calibrated_months": calibrated_months,
@@ -787,6 +813,8 @@ def apply_load_repair_and_extension(
         "linear_imputed_steps": linear_count,
         "stitched_steps": stitched_count,
         "extrapolated_steps": ext_tiled_count + ext_bill_count,
+        "max_filled_gap_days": round(max_filled_gap_days, 1),
+        "accuracy_assessment": accuracy_assessment,
     }
 
     repaired_series = _rebuild_load_series_with_metadata(
@@ -814,6 +842,76 @@ def apply_load_repair_and_extension(
         synthetic_share_pct=synthetic_share,
         warnings=warnings,
     )
+
+
+def _evaluate_repair_accuracy(
+    *,
+    diag: LoadQualityDiagnosis,
+    synthetic_share_pct: float,
+    max_filled_gap_days: float,
+    ext_method: str,
+    calibrated_months: int,
+    allow_long_gaps: bool,
+) -> Dict[str, Any]:
+    """Compute a transparent mathematical accuracy & uncertainty estimate for repaired/extended loads."""
+    cv_week_pct = float(diag.cv_week_pct) if diag.cv_week_pct is not None else 25.0
+    max_gap_d = round(float(max_filled_gap_days), 1)
+    synth_pct = float(synthetic_share_pct)
+
+    if synth_pct <= 0.0:
+        return {
+            "confidence_tier": "Exact (Measured)",
+            "estimated_energy_uncertainty_pct": 0.0,
+            "max_filled_gap_days": 0.0,
+            "weekly_cv_pct": round(cv_week_pct, 1),
+            "explanation": "No synthetic intervals were added; all active data points are directly measured.",
+        }
+
+    gap_drift = (
+        1.0
+        if max_gap_d <= 7.0
+        else (1.35 if max_gap_d <= 21.0 else 1.35 + 0.025 * min(120.0, max_gap_d - 21.0))
+    )
+    ext_factor = 1.5 if ext_method == "weekly_tiling" else (0.6 if ext_method == "monthly_bill_energy" else 1.0)
+    raw_err_pct = (synth_pct / 100.0) * max(10.0, cv_week_pct) * gap_drift * ext_factor
+    est_err_pct = round(max(0.5, min(45.0, raw_err_pct)), 1)
+
+    if max_gap_d > 21.0 or (allow_long_gaps and max_gap_d > 21.0) or synth_pct > 25.0 or est_err_pct >= 12.0:
+        tier = "Low (Long-Gap / Heavy Extrapolation — Verify)"
+    elif max_gap_d > 7.0 or synth_pct >= 5.0 or est_err_pct >= 4.0:
+        tier = "Moderate"
+    else:
+        tier = "High"
+
+    reasons: List[str] = [
+        f"~{synth_pct:.1f}% of active steps are synthetic",
+        f"observed week-to-week CV is {cv_week_pct:.1f}%"
+        if diag.cv_week_pct is not None
+        else "conservative baseline weekly CV of 25.0% assumed",
+    ]
+    if max_gap_d > 0.0:
+        reasons.append(f"largest bridged interior gap is {max_gap_d:.1f} days")
+    if ext_method == "monthly_bill_energy" and calibrated_months > 0:
+        reasons.append(f"extended period calibrated to {calibrated_months} utility bill month(s)")
+    elif ext_method == "weekly_tiling":
+        reasons.append("year extension repeats typical recorded weeks across unmeasured seasons")
+
+    caveat = (
+        "Boundary stitching preserves weekday/diurnal rhythm, not seasonal weather shifts or unseen peak spikes."
+        if max_gap_d > 21.0 or ext_method == "weekly_tiling"
+        else "Local gap fills follow neighboring patterns closely, though rare unmeasured spikes cannot be reconstructed."
+    )
+    explanation = (
+        f"Estimated total-energy uncertainty +/-{est_err_pct:.1f}% ({'; '.join(reasons)}). {caveat}"
+    )
+
+    return {
+        "confidence_tier": tier,
+        "estimated_energy_uncertainty_pct": est_err_pct,
+        "max_filled_gap_days": max_gap_d,
+        "weekly_cv_pct": round(cv_week_pct, 1),
+        "explanation": explanation,
+    }
 
 
 def format_load_quality_summary_text(summary: Optional[Dict[str, Any]]) -> str:

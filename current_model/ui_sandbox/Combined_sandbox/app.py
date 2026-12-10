@@ -105,7 +105,7 @@ def main() -> None:
             ":material/solar_power: 2. Solar",
             ":material/battery_charging_full: 3. Battery",
             ":material/power: 4. Generator",
-            ":material/tune: 5. System Mix & Rules",
+            ":material/dashboard: 5. System Overview",
             ":material/payments: 6. Financials",
             ":material/compare_arrows: 7. Scenario Comparison",
         ]

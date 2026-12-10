@@ -480,6 +480,22 @@ def _activate_module_callback(toggle_key: str) -> None:
     ):
         cfg: Optional[CombinedSystemConfig] = st.session_state.get("comb_system_cfg")
         dual_bess: Optional[DualBatterySizingResult] = st.session_state.get("comb_cached_dual_bess")
+        if dual_bess is None and cfg is not None:
+            try:
+                ls, _ = _get_active_load_series()
+                ts, p_kw, gap_arr, _, _ = _extract_active_simulation_arrays(ls)
+                rules = st.session_state.get("comb_rules_cfg") or InteractionRulesConfig()
+                dual_bess = compute_dual_battery_sizing(
+                    load_kw=p_kw,
+                    system_cfg=cfg,
+                    rules_cfg=rules,
+                    is_gap=gap_arr,
+                    include_generator_in_coupled=bool(st.session_state.get("comb_bess_include_gen", False)),
+                    timestamps=ts,
+                )
+                st.session_state["comb_cached_dual_bess"] = dual_bess
+            except Exception:
+                dual_bess = None
         if cfg is not None and dual_bess is not None and dual_bess.coupled_100_kwh > 0.0:
             cfg.battery_capacity_kwh = max(1.0, float(dual_bess.coupled_100_kwh))
             cfg.battery_power_kw = max(1.0, float(dual_bess.coupled_100_kw))

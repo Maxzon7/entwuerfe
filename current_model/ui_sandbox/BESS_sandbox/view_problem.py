@@ -62,6 +62,56 @@ from ui_sandbox.BESS_sandbox import baseline_presets as presets
 from ui_sandbox.BESS_sandbox import sandbox_bess_engine as engine
 
 
+def _get_bess_parsed_raw_csv_cached(
+    key_prefix: str,
+    file_name: str,
+    raw_csv_text: str,
+    skip_rows: int,
+) -> dict:
+    """Caches raw CSV parsing, column auto-detection, and sample date format inference."""
+    cache_key = f"{key_prefix}_parsed_raw_{file_name}"
+    text_sig = (len(raw_csv_text), raw_csv_text[:128], raw_csv_text[-128:])
+    cached = st.session_state.get(cache_key)
+    if (
+        isinstance(cached, dict)
+        and cached.get("skip_rows") == int(skip_rows)
+        and cached.get("text_sig") == text_sig
+    ):
+        return cached
+
+    df_raw = parse_csv_content(raw_csv_text, skiprows=int(skip_rows))
+    cols = list(df_raw.columns)
+    suggested_time, suggested_power, suggested_unit = detect_suggested_columns(df_raw)
+
+    sample_raw_str = ""
+    default_dayfirst = True
+    if suggested_time:
+        time_cols_present = [c for c in suggested_time if c in cols]
+        if len(time_cols_present) == 1:
+            non_na = df_raw[time_cols_present[0]].dropna()
+            sample_raw_str = str(non_na.iloc[0]) if not non_na.empty else ""
+        elif len(time_cols_present) > 1:
+            sample_raw_str = " ".join(
+                [str(df_raw[c].dropna().iloc[0]) for c in time_cols_present if not df_raw[c].dropna().empty]
+            )
+        starts_with_year = bool(re.match(r"^\s*\d{4}[./-]", sample_raw_str))
+        default_dayfirst = not starts_with_year
+
+    bundle = {
+        "skip_rows": int(skip_rows),
+        "text_sig": text_sig,
+        "df_raw": df_raw,
+        "cols": cols,
+        "suggested_time": suggested_time,
+        "suggested_power": suggested_power,
+        "suggested_unit": suggested_unit,
+        "sample_raw_str": sample_raw_str,
+        "default_dayfirst": default_dayfirst,
+    }
+    st.session_state[cache_key] = bundle
+    return bundle
+
+
 def _render_bess_csv_ingestion_pipeline(key_prefix: str = "bess_sb_csv") -> None:
     """
     1:1 CSV Ingestion and Validation Pipeline adapted from Current Situation Sandbox:
@@ -124,37 +174,51 @@ def _render_bess_csv_ingestion_pipeline(key_prefix: str = "bess_sb_csv") -> None
     files_to_process: List[Tuple[str, str]] = []
     if uploaded_files:
         st.session_state[f"{key_prefix}_demo_loaded"] = False
-        for f in uploaded_files:
-            fname = getattr(f, "name", "file.csv")
-            if fname.lower().endswith(".zip"):
-                try:
-                    with zipfile.ZipFile(io.BytesIO(f.getvalue())) as z:
-                        for member in z.namelist():
-                            if member.lower().endswith((".csv", ".txt")) and not member.startswith("__MACOSX"):
-                                try:
-                                    raw_bytes = z.read(member)
-                                    content = None
-                                    for enc in ["utf-8", "utf-8-sig", "latin1", "cp1252"]:
-                                        try:
-                                            content = raw_bytes.decode(enc)
-                                            break
-                                        except Exception:
-                                            continue
-                                    if content:
-                                        base_member = os.path.basename(member)
-                                        files_to_process.append((base_member or member, content))
-                                except Exception:
-                                    continue
-                except Exception as e:
-                    st.error(f"Error extracting ZIP archive {fname}: {e}")
-            else:
-                try:
-                    content = read_raw_content(f)
-                    files_to_process.append((fname, content))
-                except Exception as e:
-                    st.error(f"Error reading {fname}: {e}")
-        if files_to_process:
-            st.session_state[f"{key_prefix}_cached_files"] = files_to_process
+        upload_sig = tuple(
+            (
+                getattr(f, "name", "file.csv"),
+                getattr(f, "size", 0),
+                getattr(f, "file_id", None),
+            )
+            for f in uploaded_files
+        )
+        cached_sig = st.session_state.get(f"{key_prefix}_upload_sig")
+        cached_files = st.session_state.get(f"{key_prefix}_cached_files")
+        if cached_sig == upload_sig and isinstance(cached_files, list) and cached_files:
+            files_to_process = cached_files
+        else:
+            for f in uploaded_files:
+                fname = getattr(f, "name", "file.csv")
+                if fname.lower().endswith(".zip"):
+                    try:
+                        with zipfile.ZipFile(io.BytesIO(f.getvalue())) as z:
+                            for member in z.namelist():
+                                if member.lower().endswith((".csv", ".txt")) and not member.startswith("__MACOSX"):
+                                    try:
+                                        raw_bytes = z.read(member)
+                                        content = None
+                                        for enc in ["utf-8", "utf-8-sig", "latin1", "cp1252"]:
+                                            try:
+                                                content = raw_bytes.decode(enc)
+                                                break
+                                            except Exception:
+                                                continue
+                                        if content:
+                                            base_member = os.path.basename(member)
+                                            files_to_process.append((base_member or member, content))
+                                    except Exception:
+                                        continue
+                    except Exception as e:
+                        st.error(f"Error extracting ZIP archive {fname}: {e}")
+                else:
+                    try:
+                        content = read_raw_content(f)
+                        files_to_process.append((fname, content))
+                    except Exception as e:
+                        st.error(f"Error reading {fname}: {e}")
+            if files_to_process:
+                st.session_state[f"{key_prefix}_cached_files"] = files_to_process
+                st.session_state[f"{key_prefix}_upload_sig"] = upload_sig
     elif is_demo:
         demo_name, demo_content = generate_sample_demo_csv(days=365)
         files_to_process = [(demo_name, demo_content)]
@@ -194,34 +258,39 @@ def _render_bess_csv_ingestion_pipeline(key_prefix: str = "bess_sb_csv") -> None
         with st.expander(":material/search: **CSV Preview & Table Inspector**", expanded=False):
             skip_header_rows = st.number_input(
                 "Skip Header Rows:",
-                min_value=0, max_value=50, value=0, step=1,
+                min_value=0, max_value=50, value=int(st.session_state.get(f"{key_prefix}_skip_{file_name}", 0)), step=1,
                 key=f"{key_prefix}_skip_{file_name}"
             )
-            df_raw = parse_csv_content(raw_csv_text, skiprows=int(skip_header_rows))
+            parsed_bundle = _get_bess_parsed_raw_csv_cached(
+                key_prefix=key_prefix,
+                file_name=file_name,
+                raw_csv_text=raw_csv_text,
+                skip_rows=int(skip_header_rows),
+            )
+            df_raw = parsed_bundle["df_raw"]
             st.markdown(f"**Rows:** `{len(df_raw):,}` | **Columns:** `{len(df_raw.columns)}`")
             st.dataframe(df_raw.head(15), use_container_width=True, height=200)
 
-        if "df_raw" not in locals():
-            df_raw = parse_csv_content(raw_csv_text, skiprows=0)
-
-        cols = list(df_raw.columns)
-        suggested_time, suggested_power, suggested_unit = detect_suggested_columns(df_raw)
-
-        # Detect sample raw timestamp string and default dayfirst preference
-        sample_raw_str = ""
-        default_dayfirst = True
-        if suggested_time:
-            time_cols_present = [c for c in suggested_time if c in cols]
-            if len(time_cols_present) == 1:
-                sample_raw_str = str(df_raw[time_cols_present[0]].dropna().iloc[0]) if not df_raw[time_cols_present[0]].dropna().empty else ""
-            elif len(time_cols_present) > 1:
-                sample_raw_str = " ".join([str(df_raw[c].dropna().iloc[0]) for c in time_cols_present if not df_raw[c].dropna().empty])
-            starts_with_year = bool(re.match(r"^\s*\d{4}[./-]", sample_raw_str))
-            default_dayfirst = not starts_with_year
+        current_skip = int(st.session_state.get(f"{key_prefix}_skip_{file_name}", 0))
+        parsed_bundle = _get_bess_parsed_raw_csv_cached(
+            key_prefix=key_prefix,
+            file_name=file_name,
+            raw_csv_text=raw_csv_text,
+            skip_rows=current_skip,
+        )
+        df_raw = parsed_bundle["df_raw"]
+        cols = parsed_bundle["cols"]
+        suggested_time = parsed_bundle["suggested_time"]
+        suggested_power = parsed_bundle["suggested_power"]
+        suggested_unit = parsed_bundle["suggested_unit"]
+        sample_raw_str = parsed_bundle["sample_raw_str"]
+        default_dayfirst = parsed_bundle["default_dayfirst"]
 
         # Check if full raw parsed data exists in session state
         raw_cache_key = f"{key_prefix}_raw_df_{file_name}"
+        raw_meta_key = f"{key_prefix}_raw_df_meta_{file_name}"
         calc_cache_key = f"{key_prefix}_calc_data_{file_name}"
+        cur_raw_sig = (current_skip, parsed_bundle.get("text_sig"))
 
         initial_min_date = None
         initial_max_date = None
@@ -233,15 +302,24 @@ def _render_bess_csv_ingestion_pipeline(key_prefix: str = "bess_sb_csv") -> None
                 initial_max_date = df_cached_full["timestamp"].max().date()
         elif suggested_time and suggested_power:
             try:
+                init_t_cols = [c for c in suggested_time if c in cols]
+                init_p_cols = [c for c in suggested_power if c in cols]
                 df_init = process_load_profile_data(
                     df_raw=df_raw,
-                    selected_time_cols=[c for c in suggested_time if c in cols],
-                    selected_power_cols=[c for c in suggested_power if c in cols],
+                    selected_time_cols=init_t_cols,
+                    selected_power_cols=init_p_cols,
                     selected_unit=suggested_unit,
                     max_rows=len(df_raw),
                     dayfirst=default_dayfirst
                 )
                 st.session_state[raw_cache_key] = df_init
+                st.session_state[raw_meta_key] = (
+                    cur_raw_sig,
+                    tuple(init_t_cols),
+                    tuple(init_p_cols),
+                    suggested_unit,
+                    bool(default_dayfirst),
+                )
                 initial_min_date = df_init["timestamp"].min().date()
                 initial_max_date = df_init["timestamp"].max().date()
             except Exception:
@@ -334,15 +412,30 @@ def _render_bess_csv_ingestion_pipeline(key_prefix: str = "bess_sb_csv") -> None
                 continue
 
             try:
-                df_full = process_load_profile_data(
-                    df_raw=df_raw,
-                    selected_time_cols=selected_time_cols,
-                    selected_power_cols=selected_power_cols,
-                    selected_unit=selected_unit,
-                    max_rows=len(df_raw),
-                    dayfirst=dayfirst_choice
+                req_meta = (
+                    cur_raw_sig,
+                    tuple(selected_time_cols),
+                    tuple(selected_power_cols),
+                    selected_unit,
+                    bool(dayfirst_choice),
                 )
-                st.session_state[raw_cache_key] = df_full
+                if (
+                    st.session_state.get(raw_meta_key) == req_meta
+                    and isinstance(st.session_state.get(raw_cache_key), pd.DataFrame)
+                    and not st.session_state[raw_cache_key].empty
+                ):
+                    df_full = st.session_state[raw_cache_key]
+                else:
+                    df_full = process_load_profile_data(
+                        df_raw=df_raw,
+                        selected_time_cols=selected_time_cols,
+                        selected_power_cols=selected_power_cols,
+                        selected_unit=selected_unit,
+                        max_rows=len(df_raw),
+                        dayfirst=dayfirst_choice
+                    )
+                    st.session_state[raw_cache_key] = df_full
+                    st.session_state[raw_meta_key] = req_meta
 
                 min_full = df_full["timestamp"].min().date()
                 max_full = df_full["timestamp"].max().date()

@@ -10,6 +10,7 @@ total demand curve, peak annotations, grid limit line, and range sliders.
 """
 
 from typing import List, Optional
+import numpy as np
 import pandas as pd
 import plotly.graph_objects as go
 
@@ -62,9 +63,9 @@ def create_csv_inspector_figure(
         for idx, col_name in enumerate(selected_power_cols):
             if col_name in plot_df.columns:
                 fig.add_trace(
-                    go.Scatter(
+                    go.Scattergl(
                         x=plot_df["timestamp"],
-                        y=plot_df[col_name],
+                        y=np.asarray(plot_df[col_name], dtype=np.float32),
                         mode="lines",
                         name=col_name,
                         connectgaps=False,
@@ -75,9 +76,9 @@ def create_csv_inspector_figure(
 
     # 2. Main Total Demand Trace (Solid White Line)
     fig.add_trace(
-        go.Scatter(
+        go.Scattergl(
             x=plot_df["timestamp"],
-            y=plot_df[total_col],
+            y=np.asarray(plot_df[total_col], dtype=np.float32),
             mode="lines",
             name="Total Grid Demand (kW)",
             connectgaps=False,
@@ -248,9 +249,9 @@ def create_365d_baseline_figure(
 
     # 1. 15-Minute Load Curve Trace
     fig.add_trace(
-        go.Scatter(
+        go.Scattergl(
             x=df_365["timestamp"] if "timestamp" in df_365.columns else list(range(len(df_365))),
-            y=df_365[total_col],
+            y=np.asarray(df_365[total_col], dtype=np.float32),
             mode="lines",
             name="365-Day Baseline Load (kW)",
             connectgaps=False,

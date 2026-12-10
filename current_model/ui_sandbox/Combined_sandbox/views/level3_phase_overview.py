@@ -204,6 +204,12 @@ def render_unified_phase_overview_fragment(sim_res) -> None:
             "Inspect all Grid Excess, Solar, and Battery phases in one place without searching the full-year chart. "
             "Select any row and click a button below to preview it here or zoom the main chart."
         )
+        if not st.checkbox(
+            "Load Phase Overview & Event Tables",
+            value=False,
+            key="comb_po_load_explorer_chk",
+        ):
+            return
 
         # 1. Batched st.form Filter Bar
         avail_types: List[str] = ["Grid Excess"]

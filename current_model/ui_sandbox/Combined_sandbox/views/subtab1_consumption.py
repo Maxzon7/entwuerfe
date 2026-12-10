@@ -65,45 +65,29 @@ def render_subtab1_consumption(load_series: LoadSeries2025) -> None:
     Renders Subtab 1: Consumption (1-Click Reference Scenarios, CSV upload, and 4 Base KPIs).
     """
     cur_sys: CombinedSystemConfig = st.session_state["comb_system_cfg"]
-    _, act_load_kw, act_gap, rec_days, is_full_yr = _extract_active_simulation_arrays(load_series)
-    valid_load = act_load_kw[~act_gap] if (len(act_load_kw) > 0 and np.any(~act_gap)) else act_load_kw
+    _, act_load_kw, _, _, _ = _extract_active_simulation_arrays(load_series)
     ann_kwh = float(load_series.total_energy_kwh)
     peak_kw = float(load_series.peak_demand_kw)
-    avg_kw = float(np.mean(valid_load)) if len(valid_load) > 0 else 0.0
     over_arr = np.maximum(0.0, act_load_kw - float(cur_sys.grid_limit_kw))
     over_kw = float(np.max(over_arr)) if len(over_arr) > 0 else 0.0
     over_hrs = float(np.sum(over_arr > 0.05) * 0.25)
     over_kwh = float(np.sum(over_arr) * 0.25)
 
-    # 4 Base KPIs
-    k1, k2, k3, k4 = st.columns(4)
+    # 2 Base KPIs (Peak Demand & Overload above Grid Limit)
+    k1, k2 = st.columns(2)
     with k1:
-        render_kpi_card(
-            title="Annual Consumption" if is_full_yr else f"Period Consumption ({rec_days:.0f} days)",
-            value=f"{ann_kwh:,.0f} kWh",
-            subtext="Total annual electricity demand" if is_full_yr else f"Recorded demand across {rec_days:.0f} days",
-            status="default",
-        )
-    with k2:
         render_kpi_card(
             title="Peak Demand",
             value=f"{peak_kw:,.1f} kW",
             subtext="Highest 15-minute load spike",
             status="default",
         )
-    with k3:
-        render_kpi_card(
-            title="Average Load",
-            value=f"{avg_kw:,.1f} kW",
-            subtext=f"Load factor: {(avg_kw / max(1.0, peak_kw) * 100.0):.1f}%",
-            status="default",
-        )
-    with k4:
+    with k2:
         render_kpi_card(
             title="Overload above Grid Limit",
             value=f"{over_kw:,.1f} kW ({over_hrs:,.1f} hrs)",
             subtext=f"{over_kwh:,.0f} kWh above {cur_sys.grid_limit_kw:,.0f} kW limit",
-            status="ok" if over_kw <= 0.05 else "alert",
+            status="default",
         )
 
     if ann_kwh <= 0.0:
@@ -288,159 +272,187 @@ def _render_load_quality_and_repair_fragment() -> None:
         expander_title += f" — Active: {format_load_quality_summary_text(getattr(rep_s, 'repair_metadata', None))}"
 
     with st.expander(expander_title, expanded=True):
-        # Diagnostic summary row
-        d1, d2, d3, d4 = st.columns(4)
+        # Diagnostic summary row (2 essential cards)
+        d1, d2 = st.columns(2)
         with d1:
             render_kpi_card(
-                title="Recorded Coverage",
+                title="Measured Data",
                 value=f"{diag.recorded_days:.1f} days",
                 subtext="Full year" if diag.is_full_year else "Partial-year sample",
-                status="ok" if diag.is_full_year else "alert",
+                status="ok" if diag.is_full_year else "default",
             )
         with d2:
+            gap_notes: List[str] = []
+            if diag.dst_gap_count > 0:
+                gap_notes.append(f"{diag.dst_gap_count} probable DST shift(s)")
+            if diag.suspicious_zero_drops:
+                gap_notes.append(f"{len(diag.suspicious_zero_drops)} suspicious 0-kW drop(s)")
+            if not gap_notes:
+                gap_sub = (
+                    "No interior gaps"
+                    if not diag.interior_gaps
+                    else f"Recommended: {GAP_METHOD_OPTIONS.get(diag.recommended_gap_method, '')}"
+                )
+            else:
+                gap_sub = " | ".join(gap_notes)
             render_kpi_card(
-                title="Interior Gaps",
-                value=f"{len(diag.interior_gaps)} ({diag.total_gap_hours:,.1f} h)",
-                subtext=(
-                    f"{diag.dst_gap_count} probable DST shift(s)"
-                    if diag.dst_gap_count > 0
-                    else ("No interior gaps" if not diag.interior_gaps else f"Recommended: {GAP_METHOD_OPTIONS.get(diag.recommended_gap_method, '')}")
-                ),
-                status="ok" if not diag.interior_gaps else "alert",
-            )
-        with d3:
-            render_kpi_card(
-                title="Suspicious 0-kW Drops",
-                value=f"{len(diag.suspicious_zero_drops)}",
-                subtext="Opt-in checkbox below" if diag.suspicious_zero_drops else "None detected",
-                status="default" if not diag.suspicious_zero_drops else "alert",
-            )
-        with d4:
-            cv_val = f"{diag.cv_week_pct:.1f}%" if diag.cv_week_pct is not None else "N/A"
-            render_kpi_card(
-                title="Weekly Stability (CV)",
-                value=cv_val,
-                subtext=f"{diag.complete_weeks} complete week(s)",
-                status="ok" if (diag.cv_week_pct is not None and diag.cv_week_pct < 15.0) else "default",
+                title="Detected Gaps",
+                value=f"{len(diag.interior_gaps)} gap(s) ({diag.total_gap_hours:,.1f} h)",
+                subtext=gap_sub,
+                status="ok" if (not diag.interior_gaps and not diag.suspicious_zero_drops) else "default",
             )
 
-        for w_msg in diag.warnings:
-            st.warning(w_msg, icon=":material/warning:")
+        if diag.warnings:
+            st.caption(f":material/info: {' | '.join(diag.warnings)}")
 
         last_cfg: Optional[LoadRepairConfig] = (
             st.session_state.get("comb_last_repair_cfg") if has_active_repair else None
         )
 
-        # Controls Row: Section A (Gap Imputation) + Section B (Year Extension)
-        c_gap, c_ext = st.columns(2)
-        with c_gap:
-            gap_keys = list(GAP_METHOD_OPTIONS.keys())
-            default_gap_key = last_cfg.gap_method if last_cfg is not None else "ignore"
-            gap_idx = gap_keys.index(default_gap_key) if default_gap_key in gap_keys else 0
-            sel_gap_method = st.selectbox(
-                "Gap Imputation Method",
-                options=gap_keys,
-                index=gap_idx,
-                format_func=lambda k: GAP_METHOD_OPTIONS[k],
-                key="comb_repair_gap_method_sel",
-            )
-            treat_zeros = False
-            if diag.suspicious_zero_drops:
-                treat_zeros = st.checkbox(
-                    f"Include {len(diag.suspicious_zero_drops)} suspicious 0-kW drop(s) as gaps",
-                    value=bool(last_cfg.treat_zero_drops_as_gaps) if last_cfg is not None else False,
-                    key="comb_repair_zero_drops_chk",
-                )
-
+        # Controls Panel: Section A (Gap Imputation) + Section B (Year Extension)
         monthly_bill_kwh: Optional[Dict[int, float]] = None
-        with c_ext:
-            if not diag.is_full_year:
-                ext_keys = list(EXTENSION_METHOD_OPTIONS.keys())
-                default_ext_key = last_cfg.extension_method if last_cfg is not None else "none"
-                ext_idx = ext_keys.index(default_ext_key) if default_ext_key in ext_keys else 0
-                sel_ext_method = st.selectbox(
-                    "Short-Profile Year Extension (365 Days)",
-                    options=ext_keys,
-                    index=ext_idx,
-                    format_func=lambda k: EXTENSION_METHOD_OPTIONS[k],
-                    disabled=not diag.extension_eligible,
-                    key="comb_repair_ext_method_sel",
-                    help="Extends samples >= 7 days to a full 35,040-step year and unlocks 15-year financials.",
+        with st.container(border=True):
+            st.markdown("**Repair & Extension Settings**")
+            c_gap, c_ext = st.columns(2)
+            with c_gap:
+                gap_keys = list(GAP_METHOD_OPTIONS.keys())
+                default_gap_key = last_cfg.gap_method if last_cfg is not None else "ignore"
+                gap_idx = gap_keys.index(default_gap_key) if default_gap_key in gap_keys else 0
+                sel_gap_method = st.selectbox(
+                    "Gap Imputation Method",
+                    options=gap_keys,
+                    index=gap_idx,
+                    format_func=lambda k: GAP_METHOD_OPTIONS[k],
+                    key="comb_repair_gap_method_sel",
                 )
-            else:
-                sel_ext_method = "none"
-                st.caption(":material/event_available: Profile already spans a full year (>= 350 days); year extension is not required.")
+                treat_zeros = False
+                if diag.suspicious_zero_drops:
+                    treat_zeros = st.checkbox(
+                        f"Include {len(diag.suspicious_zero_drops)} suspicious 0-kW drop(s) as gaps",
+                        value=bool(last_cfg.treat_zero_drops_as_gaps) if last_cfg is not None else False,
+                        key="comb_repair_zero_drops_chk",
+                    )
+                has_long_gaps = any(
+                    g.category == "long" for g in getattr(diag, "interior_gaps", [])
+                )
+                allow_long_gaps = False
+                if sel_gap_method in ("stitch", "auto_hybrid") and has_long_gaps:
+                    allow_long_gaps = st.checkbox(
+                        "Allow stitching of long gaps (> 21 days — reduces seasonal accuracy)",
+                        value=bool(getattr(last_cfg, "allow_long_gaps", False)) if last_cfg is not None else False,
+                        key="comb_repair_allow_long_gaps_chk",
+                        help=(
+                            "Bridges gaps longer than 21 days via bidirectional slot-median stitching. "
+                            "Check the Estimated Accuracy card below before applying."
+                        ),
+                    )
 
-        # E3 Monthly-Bill Energy Calibration editor
-        if not diag.is_full_year and diag.extension_eligible and sel_ext_method == "monthly_bill_energy":
-            st.markdown("**Monthly Utility Bill Energy Targets (kWh)**")
-            if st.session_state.get("comb_e3_defaults_fp") != (raw_fp, sel_gap_method, treat_zeros):
-                base_defaults = compute_tiled_monthly_kwh_defaults(
-                    raw_series,
-                    LoadRepairConfig(gap_method=sel_gap_method, treat_zero_drops_as_gaps=treat_zeros),
-                )
-                if last_cfg is not None and last_cfg.monthly_bill_kwh:
-                    for m_i, v_i in last_cfg.monthly_bill_kwh.items():
-                        base_defaults[int(m_i)] = float(v_i)
-                st.session_state["comb_e3_defaults_df"] = pd.DataFrame(
-                    {
-                        "MonthIdx": list(range(1, 13)),
-                        "Month": _MONTH_LABELS_SHORT,
-                        "Bill Energy (kWh)": [round(base_defaults[m], 1) for m in range(1, 13)],
-                    }
-                )
-                st.session_state["comb_e3_defaults_fp"] = (raw_fp, sel_gap_method, treat_zeros)
+            with c_ext:
+                if not diag.is_full_year:
+                    ext_keys = list(EXTENSION_METHOD_OPTIONS.keys())
+                    default_ext_key = last_cfg.extension_method if last_cfg is not None else "none"
+                    ext_idx = ext_keys.index(default_ext_key) if default_ext_key in ext_keys else 0
+                    sel_ext_method = st.selectbox(
+                        "Short-Profile Year Extension (365 Days)",
+                        options=ext_keys,
+                        index=ext_idx,
+                        format_func=lambda k: EXTENSION_METHOD_OPTIONS[k],
+                        disabled=not diag.extension_eligible,
+                        key="comb_repair_ext_method_sel",
+                        help="Extends samples >= 7 days to a full 35,040-step year and unlocks 15-year financials.",
+                    )
+                else:
+                    sel_ext_method = "none"
+                    st.caption(":material/event_available: Profile already spans a full year (>= 350 days); year extension is not required.")
 
-            edited_bill_df = st.data_editor(
-                st.session_state["comb_e3_defaults_df"],
-                hide_index=True,
-                use_container_width=True,
-                column_config={
-                    "MonthIdx": None,
-                    "Month": st.column_config.TextColumn("Month", disabled=True),
-                    "Bill Energy (kWh)": st.column_config.NumberColumn("Bill Energy (kWh)", min_value=0.0, step=100.0, format="%.1f"),
-                },
-                key="comb_repair_e3_bill_editor",
-            )
-            monthly_bill_kwh = {
-                int(row["MonthIdx"]): float(row["Bill Energy (kWh)"] or 0.0)
-                for _, row in edited_bill_df.iterrows()
-            }
+            # E3 Monthly-Bill Energy Calibration editor
+            if not diag.is_full_year and diag.extension_eligible and sel_ext_method == "monthly_bill_energy":
+                st.markdown("**Monthly Utility Bill Energy Targets (kWh)**")
+                if st.session_state.get("comb_e3_defaults_fp") != (raw_fp, sel_gap_method, treat_zeros, allow_long_gaps):
+                    base_defaults = compute_tiled_monthly_kwh_defaults(
+                        raw_series,
+                        LoadRepairConfig(
+                            gap_method=sel_gap_method,
+                            treat_zero_drops_as_gaps=treat_zeros,
+                            allow_long_gaps=allow_long_gaps,
+                        ),
+                    )
+                    if last_cfg is not None and last_cfg.monthly_bill_kwh:
+                        for m_i, v_i in last_cfg.monthly_bill_kwh.items():
+                            base_defaults[int(m_i)] = float(v_i)
+                    st.session_state["comb_e3_defaults_df"] = pd.DataFrame(
+                        {
+                            "MonthIdx": list(range(1, 13)),
+                            "Month": _MONTH_LABELS_SHORT,
+                            "Bill Energy (kWh)": [round(base_defaults[m], 1) for m in range(1, 13)],
+                        }
+                    )
+                    st.session_state["comb_e3_defaults_fp"] = (raw_fp, sel_gap_method, treat_zeros, allow_long_gaps)
+
+                edited_bill_df = st.data_editor(
+                    st.session_state["comb_e3_defaults_df"],
+                    hide_index=True,
+                    use_container_width=True,
+                    column_config={
+                        "MonthIdx": None,
+                        "Month": st.column_config.TextColumn("Month", disabled=True),
+                        "Bill Energy (kWh)": st.column_config.NumberColumn("Bill Energy (kWh)", min_value=0.0, step=100.0, format="%.1f"),
+                    },
+                    key="comb_repair_e3_bill_editor",
+                )
+                monthly_bill_kwh = {
+                    int(row["MonthIdx"]): float(row["Bill Energy (kWh)"] or 0.0)
+                    for _, row in edited_bill_df.iterrows()
+                }
 
         preview_cfg = LoadRepairConfig(
             gap_method=sel_gap_method,
             treat_zero_drops_as_gaps=treat_zeros,
+            allow_long_gaps=allow_long_gaps,
             extension_method=sel_ext_method,
             monthly_bill_kwh=monthly_bill_kwh,
         )
         preview_res = apply_load_repair_and_extension(raw_series, preview_cfg, diagnosis=diag)
 
-        for pw in preview_res.warnings:
-            st.warning(pw, icon=":material/info:")
+        # Live Preview KPIs + Integrated Accuracy Card (runs strictly inside @st.fragment)
+        acc = (preview_res.summary or {}).get("accuracy_assessment") or {}
+        tier = str(acc.get("confidence_tier", "Exact (Measured)"))
+        err_pct = float(acc.get("estimated_energy_uncertainty_pct", 0.0))
+        expl = str(acc.get("explanation", ""))
+        short_tier = "Low — Verify" if tier.startswith("Low") else tier
 
-        # Live Preview KPIs (runs strictly inside @st.fragment)
         pk1, pk2, pk3 = st.columns(3)
         with pk1:
+            peak_sub = (
+                f"{preview_res.peak_delta_kw:+,.1f} kW vs. raw"
+                if abs(preview_res.peak_delta_kw) >= 0.05
+                else "Unchanged vs. raw"
+            )
             render_kpi_card(
-                title="Energy Change (Preview)",
-                value=f"{preview_res.energy_delta_kwh:+,.0f} kWh",
-                subtext=f"{preview_res.energy_delta_pct:+.1f}% vs. raw profile",
+                title="Resulting Peak Demand",
+                value=f"{preview_res.repaired_series.peak_demand_kw:,.1f} kW",
+                subtext=peak_sub,
                 status="default",
             )
         with pk2:
             render_kpi_card(
-                title="Peak Change (Preview)",
-                value=f"{preview_res.peak_delta_kw:+,.1f} kW",
-                subtext=f"Preview peak: {preview_res.repaired_series.peak_demand_kw:,.1f} kW",
-                status="default",
-            )
-        with pk3:
-            render_kpi_card(
-                title="Filled / Extended Share",
+                title="Repaired Data Share",
                 value=f"{preview_res.synthetic_share_pct:.1f}%",
                 subtext=format_load_quality_summary_text(preview_res.summary),
                 status="ok" if preview_res.synthetic_share_pct == 0.0 else "default",
             )
+        with pk3:
+            render_kpi_card(
+                title="Annual Energy Uncertainty",
+                value="Exact" if preview_res.synthetic_share_pct <= 0.0 else f"±{err_pct:.1f}%",
+                subtext="100% measured" if preview_res.synthetic_share_pct <= 0.0 else f"Shape/Peak Confidence: {short_tier}",
+                status="ok" if (preview_res.synthetic_share_pct <= 0.0 or tier == "High") else "default",
+            )
+
+        if preview_res.synthetic_share_pct > 0.0 and expl:
+            st.caption(f":material/analytics: {expl}")
+        elif preview_res.warnings:
+            st.caption(f":material/info: {' | '.join(preview_res.warnings)}")
 
         fig_prev = create_load_repair_preview_figure(
             timestamps=preview_res.repaired_series.timestamps,
@@ -479,3 +491,55 @@ def _render_load_quality_and_repair_fragment() -> None:
                 st.session_state.pop("comb_last_repair_cfg", None)
                 _sync_shared_load_series()
                 st.rerun()
+
+        with st.expander("How Gap Repair, Year Extension & Accuracy Work", expanded=False, icon=":material/help_outline:"):
+            cv_live = float(acc.get("weekly_cv_pct", diag.cv_week_pct if diag.cv_week_pct is not None else 25.0))
+            max_gap_live = float(acc.get("max_filled_gap_days", 0.0))
+            drift_live = (
+                1.0
+                if max_gap_live <= 7.0
+                else (1.35 if max_gap_live <= 21.0 else 1.35 + 0.025 * min(120.0, max_gap_live - 21.0))
+            )
+            ext_live = 1.5 if sel_ext_method == "weekly_tiling" else (0.6 if sel_ext_method == "monthly_bill_energy" else 1.0)
+            if preview_res.synthetic_share_pct > 0.0:
+                live_calc_block = (
+                    f"\n**Live Calculation for Current Preview**\n"
+                    f"- `Repaired Share = {preview_res.synthetic_share_pct:.1f}%` "
+                    f"(the remaining `{100.0 - preview_res.synthetic_share_pct:.1f}%` is directly measured with `0%` error)\n"
+                    f"- `Weekly Stability (CV) = {cv_live:.1f}%` "
+                    f"(measured across `{diag.complete_weeks}` complete week(s))\n"
+                    f"- `Gap Drift Factor = {drift_live:.2f}` "
+                    f"(from largest bridged gap `{max_gap_live:.1f} days`)\n"
+                    f"- `Extension Factor = {ext_live:.1f}` "
+                    f"(`1.0` = no year extension, `1.5` = weekly tiling, `0.6` = monthly bill calibration)\n"
+                    f"- **Result:** `{preview_res.synthetic_share_pct:.1f}% * {cv_live:.1f}% * {drift_live:.2f} * {ext_live:.1f} ≈ ±{err_pct:.1f}%` "
+                    f"(bounded to `0.5%–45.0%`) -> **Shape/Peak Confidence: `{short_tier}`**\n"
+                )
+            else:
+                live_calc_block = (
+                    "\n**Live Calculation for Current Preview**\n"
+                    "- `Repaired Share = 0.0%` — all active intervals are measured, so **Annual Energy Uncertainty = `Exact` (`0.0%`)**.\n"
+                )
+
+            st.markdown(
+                f"""
+**1. Gap Imputation Methods**
+- **Linear Micro-Gap (`<= 2 h` / `<= 8 steps`):** Draws a straight line between the last measured value before the gap and the first measured value after it: `P(t) = P_start + alpha * (P_end - P_start)`. Best for short meter dropouts or DST clock shifts.
+- **Pre/Post Calendar Stitching:** Replaces missing intervals using the matching **weekday & 15-minute slot** measured directly before and after the gap, blending smoothly across the gap: `P(t) = w(t) * P_before(slot) + (1 - w(t)) * P_after(slot)`, where `w(t)` ramps linearly from `1` at the start of the gap to `0` at the end.
+- **Auto-Hybrid (Recommended):** Uses fast linear interpolation for micro-gaps (`<= 2 h`) and calendar stitching for medium/multi-day gaps.
+- **Long Gaps (`> 21 days`, opt-in):** Skipped by default because seasonal weather and holiday schedules can differ across months. Enabling long-gap stitching closes them mathematically via boundary calendar blending, but seasonal shifts inside the gap remain unknown.
+
+**2. Short-Profile Year Extension (`>= 7 days -> 365 days`)**
+- **Weekly Tiling (E1):** Computes the typical power per `(weekday, 15-min slot)` from all recorded days (median profile) and tiles it across the unmeasured months of the year.
+- **Monthly Bill Calibration (E3):** Starts from the tiled baseline and multiplies each extended month by `Bill_kWh / Tiled_Month_kWh` so monthly total consumption matches your utility bills exactly.
+
+**3. Annual Energy Uncertainty vs. Shape/Peak Confidence (Formulas)**
+- **Weekly Stability (`CV`):** `CV = StdDev(Weekly kWh) / Mean(Weekly kWh)`. A low CV (`< 15%`) means week-to-week electricity demand is consistent and predictable.
+- **Gap Drift Factor:** `1.0` for gaps `<= 7 d`, `1.35` for `7–21 d`, and `1.35 + 0.025 * min(120, gap_days - 21)` above `21 d`.
+- **Extension Factor:** `1.0` (no year extension), `1.5` (Weekly Tiling across unseen seasons), or `0.6` (Monthly Bill Calibration).
+- **Annual Energy Uncertainty (`±%`):** `Repaired Share * Weekly CV * Gap Drift Factor * Extension Factor` (bounded between `0.5%` and `45.0%`).
+- **Why `±%` can be small while Shape/Peak Confidence is `Low — Verify`:**
+  The `±%` metric applies **only to the total annual energy (`kWh`)** — because most of the year is directly measured (`0%` error), even a large uncertainty inside a 3-week gap only shifts the annual total by a few percent. **Shape/Peak Confidence** (`High`: `< 5%` synthetic & gaps `<= 7 d`; `Moderate`: `7–21 d` or `5–25%` synthetic; `Low — Verify`: gaps `> 21 d`, `> 25%` synthetic, or `>= 12%` energy uncertainty) warns that individual **15-minute peaks, holidays, or weather shifts inside a long gap** cannot be known and should be checked before battery sizing.
+{live_calc_block}
+                """.strip()
+            )

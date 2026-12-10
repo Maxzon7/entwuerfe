@@ -10,6 +10,10 @@ import streamlit as st
 from .level3_phase_overview import render_unified_phase_overview_fragment
 from .state_and_helpers import (
     DEFAULT_POWERFLOW_COLORS,
+    InteractionRulesConfig,
+    RULE1_OPTIONS,
+    RULE2_OPTIONS,
+    RULE3_OPTIONS,
     fmt_num,
     fmt_curr,
     render_kpi_card,
@@ -132,7 +136,7 @@ def _render_master_dispatch_chart_fragment(sim_res) -> None:
             cycles_yr = float(getattr(kpis, "battery_equivalent_cycles", 0.0)) if kpis is not None else 0.0
             st.info(
                 f"**:material/compress: Battery Utilization Notice (Min SoC {live_min_soc:.1f}% | {cycles_yr:.1f} cyc/yr)**\n\n"
-                "Your battery stays above 50% SoC all year. Visit **5. System Mix & Rules** to test a compact "
+                "Your battery stays above 50% SoC all year. Visit **5. System Overview** to test a compact "
                 "Battery + Generator mix for higher storage utilization."
             )
     elif has_active_system and has_unmet:
@@ -157,7 +161,7 @@ def _render_master_dispatch_chart_fragment(sim_res) -> None:
             elif live_min_soc is not None and live_min_soc <= float(cfg.min_soc_pct) + 2.0:
                 reason_hint = (
                     f"**Storage Capacity Depleted (`kWh`):** Battery emptied to SoC Min ({cfg.min_soc_pct:.0f}%) "
-                    "during multi-hour / multi-day clusters. Increase Battery `kWh` or add a Generator in **5. System Mix & Rules**."
+                    "during multi-hour / multi-day clusters. Increase Battery `kWh` or add a Generator in **5. System Overview**."
                 )
         st.warning(
             f"**:material/warning: Remaining Overload ({unmet_kwh:,.0f} kWh across {unmet_hours:,.1f} hrs)**\n\n"
@@ -266,6 +270,106 @@ def _render_master_dispatch_chart_fragment(sim_res) -> None:
                 st.rerun(scope="fragment")
 
 
+def _render_interaction_rules_expander() -> None:
+    """Renders Dispatch Interaction Rules (Rules 1-3) as a collapsible control bar above the dispatch chart."""
+    cur_rules: InteractionRulesConfig = st.session_state["comb_rules_cfg"]
+    r1_short = "Battery first" if cur_rules.rule1_peak_priority == "battery_first" else "Generator first"
+    r2_short = (
+        "Peak Shaving only"
+        if cur_rules.rule2_battery_strategy == "peak_shaving_only"
+        else f"Self-Consumption ({cur_rules.peak_reserve_soc_pct:.0f}% res.)"
+    )
+    r3_short = str(RULE3_OPTIONS.get(cur_rules.rule3_charging_sources, cur_rules.rule3_charging_sources))
+
+    r1_keys = list(RULE1_OPTIONS.keys())
+    r2_keys = list(RULE2_OPTIONS.keys())
+    r3_keys = list(RULE3_OPTIONS.keys())
+
+    with st.expander(
+        f"Dispatch & Interaction Rules — {r1_short} | {r2_short} | {r3_short}",
+        expanded=False,
+        icon=":material/rule:",
+    ):
+        st.caption(
+            ":material/solar_power: **Automatic Solar Priority:** Whenever Solar is active, PV feeds your "
+            "Consumption directly first before the Battery or Generator ever step in."
+        )
+        with st.form("comb_rules_form"):
+            with st.container(border=True):
+                r_c1, r_c2, r_c3 = st.columns(3)
+
+                with r_c1:
+                    st.markdown("##### :material/priority_high: Rule 1 – Peak Priority")
+                    st.caption("Who steps in first when remaining demand (after direct Solar) exceeds the Grid Limit?")
+                    rule1_val = st.radio(
+                        "Rule 1 Priority",
+                        options=r1_keys,
+                        index=r1_keys.index(cur_rules.rule1_peak_priority) if cur_rules.rule1_peak_priority in r1_keys else 0,
+                        format_func=lambda k: RULE1_OPTIONS[k],
+                        label_visibility="collapsed",
+                        key="comb_rule1_select",
+                    )
+                    st.caption(
+                        "Battery first: Battery absorbs peaks first; Generator starts as backup. / "
+                        "Generator first: Generator covers sustained peaks; Battery covers small or excess peaks."
+                    )
+
+                with r_c2:
+                    st.markdown("##### :material/battery_saver: Rule 2 – Daily Battery Use")
+                    st.caption("May stored battery energy also be used when demand is below the Grid Limit?")
+                    rule2_val = st.radio(
+                        "Rule 2 Strategy",
+                        options=r2_keys,
+                        index=r2_keys.index(cur_rules.rule2_battery_strategy) if cur_rules.rule2_battery_strategy in r2_keys else 0,
+                        format_func=lambda k: RULE2_OPTIONS[k],
+                        label_visibility="collapsed",
+                        key="comb_rule2_select",
+                    )
+                    reserve_val = st.slider(
+                        "Peak Reserve SoC (%)",
+                        min_value=10,
+                        max_value=90,
+                        value=int(np.clip(cur_rules.peak_reserve_soc_pct, 10, 90)),
+                        step=5,
+                        key="comb_rule2_reserve_slider",
+                    )
+                    st.caption(
+                        "If Self-Consumption + Peak Reserve is active, extra solar energy shifts into evening load "
+                        "while protecting this SoC % exclusively for peak shaving. "
+                        "(When Solar is inactive, the battery operates in pure Peak Shaving mode)."
+                    )
+
+                with r_c3:
+                    st.markdown("##### :material/bolt: Rule 3 – Charging Sources")
+                    st.caption("Where and when does the Battery recharge?")
+                    rule3_val = st.radio(
+                        "Rule 3 Charging",
+                        options=r3_keys,
+                        index=r3_keys.index(cur_rules.rule3_charging_sources) if cur_rules.rule3_charging_sources in r3_keys else 0,
+                        format_func=lambda k: RULE3_OPTIONS[k],
+                        label_visibility="collapsed",
+                        key="comb_rule3_select",
+                    )
+                    st.caption(
+                        "Options range from Solar only to full multi-source coupling (Solar surplus + Grid headroom + Generator excess)."
+                    )
+
+            rules_submitted = st.form_submit_button(
+                "Apply Interaction Rules",
+                type="primary",
+                use_container_width=True,
+            )
+
+        if rules_submitted:
+            cur_rules.rule1_peak_priority = str(rule1_val)
+            cur_rules.rule2_battery_strategy = str(rule2_val)
+            cur_rules.peak_reserve_soc_pct = float(reserve_val)
+            cur_rules.rule3_charging_sources = str(rule3_val)
+            st.session_state.pop("comb_mix_preview_bundle", None)
+            st.session_state.pop("comb_cached_excel_bytes", None)
+            st.rerun()
+
+
 def render_level3_permanent_master_output(sim_res) -> None:
     """
     Renders Level 3 permanently below the sub-tabs so it stays visible across all tab switches:
@@ -345,7 +449,10 @@ def render_level3_permanent_master_output(sim_res) -> None:
                 status="default",
             )
 
-    # 2. Shared Synchronized 15-Minute Master Chart (isolated in fragment)
+    # 2. Collapsible Dispatch & Interaction Rules directly above Master Chart
+    _render_interaction_rules_expander()
+
+    # 3. Shared Synchronized 15-Minute Master Chart (isolated in fragment)
     _render_master_dispatch_chart_fragment(sim_res=sim_res)
 
     # 2b. Unified Phase Overview & Event Explorer (isolated in sibling fragment)

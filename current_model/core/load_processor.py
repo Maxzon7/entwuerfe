@@ -15,11 +15,67 @@ import pandas as pd
 import numpy as np
 
 
+_DT_EXTRACT_RE = re.compile(r'(\b\d{1,4}[./-]\d{1,2}[./-]\d{2,4}(?:\s+\d{1,2}:\d{2}(?::\d{2})?)?\b)')
+_TIME_ONLY_RE = re.compile(r'^\s*\d{1,2}:\d{2}(?::\d{2})?\s*$')
+_STARTS_WITH_YEAR_RE = re.compile(r'^\s*\d{4}')
+
+_COMMON_DT_FORMATS_DAYFIRST = (
+    "%d.%m.%Y %H:%M",
+    "%d.%m.%Y %H:%M:%S",
+    "%d/%m/%Y %H:%M",
+    "%d/%m/%Y %H:%M:%S",
+    "%d-%m-%Y %H:%M",
+    "%d-%m-%Y %H:%M:%S",
+    "%d.%m.%Y",
+    "%d/%m/%Y",
+)
+
+_COMMON_DT_FORMATS_MONTHFIRST = (
+    "%m/%d/%Y %H:%M",
+    "%m/%d/%Y %H:%M:%S",
+    "%m-%d-%Y %H:%M",
+    "%m-%d-%Y %H:%M:%S",
+    "%m/%d/%Y",
+)
+
+_COMMON_DT_FORMATS_ISO = (
+    "%Y-%m-%d %H:%M:%S",
+    "%Y-%m-%d %H:%M",
+    "%Y-%m-%dT%H:%M:%S",
+    "%Y-%m-%dT%H:%M",
+    "%Y/%m/%d %H:%M:%S",
+    "%Y/%m/%d %H:%M",
+    "%Y.%m.%d %H:%M:%S",
+    "%Y.%m.%d %H:%M",
+    "%Y-%m-%d",
+)
+
+
 def _extract_datetime_string(s: str) -> str:
     """Extracts date/time pattern (e.g. DD.MM.YYYY HH:MM:SS) if mixed with extraneous ID text."""
     s_str = str(s).strip()
-    match = re.search(r'(\b\d{1,4}[./-]\d{1,2}[./-]\d{2,4}(?:\s+\d{1,2}:\d{2}(?::\d{2})?)?\b)', s_str)
+    match = _DT_EXTRACT_RE.search(s_str)
     return match.group(1) if match else s_str
+
+
+def _infer_strptime_format(sample_str: str, dayfirst_pref: bool, starts_with_year: bool) -> Optional[str]:
+    """Tests common explicit strptime formats against a single sample string."""
+    s = str(sample_str).strip()
+    if not s:
+        return None
+    if starts_with_year:
+        candidates = _COMMON_DT_FORMATS_ISO + _COMMON_DT_FORMATS_DAYFIRST + _COMMON_DT_FORMATS_MONTHFIRST
+    elif dayfirst_pref:
+        candidates = _COMMON_DT_FORMATS_DAYFIRST + _COMMON_DT_FORMATS_ISO + _COMMON_DT_FORMATS_MONTHFIRST
+    else:
+        candidates = _COMMON_DT_FORMATS_MONTHFIRST + _COMMON_DT_FORMATS_ISO + _COMMON_DT_FORMATS_DAYFIRST
+    for fmt in candidates:
+        try:
+            pd.to_datetime(s, format=fmt)
+            return fmt
+        except Exception:
+            continue
+    return None
 
 
 def _try_parse_timestamps(
@@ -31,32 +87,74 @@ def _try_parse_timestamps(
     if not cols:
         return None, True
 
+    if len(cols) == 1 and pd.api.types.is_datetime64_any_dtype(df[cols[0]]):
+        return df[cols[0]], True
+
     if len(cols) == 1:
         raw_ts = df[cols[0]].astype(str).str.strip()
     else:
-        raw_ts = df[cols].astype(str).agg(' '.join, axis=1)
+        raw_ts = df[cols[0]].astype(str).str.strip()
+        for c in cols[1:]:
+            raw_ts = raw_ts + " " + df[c].astype(str).str.strip()
 
-    cleaned_ts = raw_ts.apply(_extract_datetime_string)
-    sample_first = cleaned_ts.dropna().iloc[0] if not cleaned_ts.dropna().empty else ""
-    starts_with_year = bool(re.match(r"^\s*\d{4}", str(sample_first)))
+    n_total = len(raw_ts)
+    if n_total == 0:
+        return None, True
 
-    # Candidates:
-    # 1. Standard dayfirst=True (DD/MM/YYYY, DD.MM.YYYY)
-    # 2. Standard dayfirst=False (YYYY-MM-DD or MM/DD/YYYY)
-    # 3. format="mixed"
+    # Only run per-row regex extraction if a sample contains extraneous non-datetime text
+    sample_vals = [v for v in raw_ts.head(50).tolist() if v and v.lower() not in ("nan", "none", "nat")]
+    sample_first = sample_vals[0] if sample_vals else ""
+    needs_regex_extract = any(not (_DT_EXTRACT_RE.fullmatch(v) or _TIME_ONLY_RE.match(v)) for v in sample_vals)
+    cleaned_ts = raw_ts.apply(_extract_datetime_string) if needs_regex_extract else raw_ts
+
+    if needs_regex_extract:
+        sample_first = _extract_datetime_string(sample_first)
+
+    starts_with_year = bool(_STARTS_WITH_YEAR_RE.match(str(sample_first)))
+    pref_dayfirst = (not starts_with_year) if dayfirst is None else bool(dayfirst)
+
+    # Fast-path 0: Time-only sequences (e.g. 00:00..23:45 repeated across days)
+    if sample_vals and all(_TIME_ONLY_RE.match(v) for v in sample_vals):
+        if float(cleaned_ts.str.match(_TIME_ONLY_RE).mean()) > 0.8:
+            anchored_ts = pd.date_range("2026-01-01 00:00:00", periods=len(df), freq="15min")
+            return pd.Series(anchored_ts, index=df.index), True
+
+    # Fast-path 1: Explicit strptime format inferred from sample (C-speed vectorized parsing)
+    inferred_fmt = _infer_strptime_format(sample_first, pref_dayfirst, starts_with_year)
+    if inferred_fmt is not None:
+        p_fmt = pd.to_datetime(cleaned_ts, format=inferred_fmt, errors="coerce")
+        if p_fmt.notnull().sum() >= max(1, int(0.99 * n_total)):
+            used_df = (not starts_with_year) if ("%d" in inferred_fmt and not inferred_fmt.startswith("%m")) else False
+            if dayfirst is not None:
+                used_df = bool(dayfirst)
+            return p_fmt, used_df
+
+    # Fast-path 2: Try preferred dayfirst first and short-circuit at >= 99% coverage
     candidates = []
+    if pref_dayfirst:
+        p_dtrue = pd.to_datetime(cleaned_ts, dayfirst=True, errors="coerce")
+        if p_dtrue.notnull().sum() >= max(1, int(0.99 * n_total)):
+            return p_dtrue, True
+        candidates.append((p_dtrue.notnull().sum(), True, p_dtrue))
 
-    p_dtrue = pd.to_datetime(cleaned_ts, dayfirst=True, errors="coerce")
-    candidates.append((p_dtrue.notnull().sum(), True, p_dtrue))
+        p_dfalse = pd.to_datetime(cleaned_ts, dayfirst=False, errors="coerce")
+        candidates.append((p_dfalse.notnull().sum(), False, p_dfalse))
+    else:
+        p_dfalse = pd.to_datetime(cleaned_ts, dayfirst=False, errors="coerce")
+        if p_dfalse.notnull().sum() >= max(1, int(0.99 * n_total)):
+            return p_dfalse, False
+        candidates.append((p_dfalse.notnull().sum(), False, p_dfalse))
 
-    p_dfalse = pd.to_datetime(cleaned_ts, dayfirst=False, errors="coerce")
-    candidates.append((p_dfalse.notnull().sum(), False, p_dfalse))
+        p_dtrue = pd.to_datetime(cleaned_ts, dayfirst=True, errors="coerce")
+        candidates.append((p_dtrue.notnull().sum(), True, p_dtrue))
 
-    try:
-        p_mixed = pd.to_datetime(cleaned_ts, format="mixed", errors="coerce")
-        candidates.append((p_mixed.notnull().sum(), not starts_with_year, p_mixed))
-    except Exception:
-        pass
+    best_so_far = max(c[0] for c in candidates) if candidates else 0
+    if best_so_far < max(1, int(0.95 * n_total)):
+        try:
+            p_mixed = pd.to_datetime(cleaned_ts, format="mixed", errors="coerce")
+            candidates.append((p_mixed.notnull().sum(), not starts_with_year, p_mixed))
+        except Exception:
+            pass
 
     # Sort candidates by number of successfully parsed timestamps descending
     candidates.sort(key=lambda x: x[0], reverse=True)
@@ -77,10 +175,10 @@ def _try_parse_timestamps(
         if len(valid_subset) > 96 and valid_subset.dt.date.nunique() == 1:
             time_diffs = valid_subset.diff().dt.total_seconds()
             has_backward_jumps = bool((time_diffs < 0).any())
-            time_str_match = bool(cleaned_ts.str.match(r"^\s*\d{1,2}:\d{2}(?::\d{2})?\s*$").mean() > 0.8)
+            time_str_match = bool(cleaned_ts.str.match(_TIME_ONLY_RE).mean() > 0.8)
             if has_backward_jumps or time_str_match:
                 is_time_only = True
-        elif len(cleaned_ts) > 0 and bool(cleaned_ts.str.match(r"^\s*\d{1,2}:\d{2}(?::\d{2})?\s*$").mean() > 0.8):
+        elif len(cleaned_ts) > 0 and bool(cleaned_ts.str.match(_TIME_ONLY_RE).mean() > 0.8):
             is_time_only = True
 
         if is_time_only:
@@ -143,11 +241,12 @@ def process_load_profile_data(
             continue
         series = df_sliced.loc[valid_mask, p_col]
 
-        # Clean European decimal commas and thousand spaces
-        if series.dtype == object:
-            series = series.astype(str).str.replace(" ", "").str.replace(",", ".")
-
-        numeric_series = pd.to_numeric(series, errors="coerce").fillna(0.0)
+        # Clean European decimal commas and thousand spaces only when column is non-numeric
+        if pd.api.types.is_numeric_dtype(series):
+            numeric_series = series.fillna(0.0).astype(float)
+        else:
+            series_str = series.astype(str).str.replace(" ", "", regex=False).str.replace(",", ".", regex=False)
+            numeric_series = pd.to_numeric(series_str, errors="coerce").fillna(0.0)
 
         # Apply Unit Multiplier to convert to active power (kW)
         if "15-min" in selected_unit:

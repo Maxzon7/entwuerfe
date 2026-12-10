@@ -26,13 +26,13 @@ import pandas as pd
 import numpy as np
 
 try:
-    from current_model.core.csv_parser import read_raw_content, parse_csv_content, detect_suggested_columns, generate_sample_demo_csv
+    from current_model.core.csv_parser import read_raw_content, parse_csv_content, parse_csv_preview, detect_suggested_columns, generate_sample_demo_csv
     from current_model.core.load_processor import process_load_profile_data
     from current_model.core.metrics_engine import compute_load_profile_kpis
     from current_model.ui.common.cards import render_kpi_card
     from current_model.ui.common.session_utils import detect_load_profile_gaps
 except ImportError:
-    from core.csv_parser import read_raw_content, parse_csv_content, detect_suggested_columns, generate_sample_demo_csv
+    from core.csv_parser import read_raw_content, parse_csv_content, parse_csv_preview, detect_suggested_columns, generate_sample_demo_csv
     from core.load_processor import process_load_profile_data
     from core.metrics_engine import compute_load_profile_kpis
     from ui.common.cards import render_kpi_card
@@ -86,7 +86,7 @@ def _get_parsed_raw_csv_cached(
     raw_csv_text: str,
     skip_rows: int,
 ) -> dict:
-    """Caches raw CSV parsing, column auto-detection, and sample date format inference."""
+    """Caches lightweight CSV preview parsing, column auto-detection, and min/max date bounds."""
     cache_key = f"{key_prefix}_parsed_raw_{file_name}"
     text_sig = (len(raw_csv_text), raw_csv_text[:128], raw_csv_text[-128:])
     cached = st.session_state.get(cache_key)
@@ -97,34 +97,63 @@ def _get_parsed_raw_csv_cached(
     ):
         return cached
 
-    df_raw = parse_csv_content(raw_csv_text, skiprows=int(skip_rows))
-    cols = list(df_raw.columns)
-    suggested_time, suggested_power, suggested_unit = detect_suggested_columns(df_raw)
+    df_preview, df_last, approx_rows = parse_csv_preview(raw_csv_text, skiprows=int(skip_rows), preview_rows=50)
+    cols = list(df_preview.columns)
+    suggested_time, suggested_power, suggested_unit = detect_suggested_columns(df_preview)
 
     sample_raw_str = ""
     default_dayfirst = True
     if suggested_time:
         time_cols_present = [c for c in suggested_time if c in cols]
         if len(time_cols_present) == 1:
-            non_na = df_raw[time_cols_present[0]].dropna()
+            non_na = df_preview[time_cols_present[0]].dropna()
             sample_raw_str = str(non_na.iloc[0]) if not non_na.empty else ""
         elif len(time_cols_present) > 1:
             sample_raw_str = " ".join(
-                [str(df_raw[c].dropna().iloc[0]) for c in time_cols_present if not df_raw[c].dropna().empty]
+                [str(df_preview[c].dropna().iloc[0]) for c in time_cols_present if not df_preview[c].dropna().empty]
             )
         starts_with_year = bool(re.match(r"^\s*\d{4}[./-]", sample_raw_str))
         default_dayfirst = not starts_with_year
 
+    preview_min_date = None
+    preview_max_date = None
+    if suggested_time and suggested_power:
+        try:
+            init_t_cols = [c for c in suggested_time if c in cols]
+            init_p_cols = [c for c in suggested_power if c in cols]
+            if init_t_cols and init_p_cols:
+                df_bounds_src = (
+                    pd.concat([df_preview, df_last], ignore_index=True)
+                    if df_last is not None and not df_last.empty
+                    else df_preview
+                )
+                df_bounds = process_load_profile_data(
+                    df_raw=df_bounds_src,
+                    selected_time_cols=init_t_cols,
+                    selected_power_cols=init_p_cols,
+                    selected_unit=suggested_unit,
+                    max_rows=len(df_bounds_src),
+                    dayfirst=default_dayfirst,
+                )
+                if not df_bounds.empty and "timestamp" in df_bounds.columns:
+                    preview_min_date = df_bounds["timestamp"].min().date()
+                    preview_max_date = df_bounds["timestamp"].max().date()
+        except Exception:
+            pass
+
     bundle = {
         "skip_rows": int(skip_rows),
         "text_sig": text_sig,
-        "df_raw": df_raw,
+        "df_raw": df_preview,
+        "approx_rows": int(approx_rows),
         "cols": cols,
         "suggested_time": suggested_time,
         "suggested_power": suggested_power,
         "suggested_unit": suggested_unit,
         "sample_raw_str": sample_raw_str,
         "default_dayfirst": default_dayfirst,
+        "preview_min_date": preview_min_date,
+        "preview_max_date": preview_max_date,
     }
     st.session_state[cache_key] = bundle
     return bundle
@@ -154,7 +183,8 @@ def _render_csv_header_preview_fragment(key_prefix: str, file_name: str, raw_csv
             skip_rows=int(skip_header_rows),
         )
         df_raw = bundle["df_raw"]
-        st.markdown(f"**Rows:** `{len(df_raw):,}` | **Columns:** `{len(df_raw.columns)}`")
+        approx_rows = int(bundle.get("approx_rows", len(df_raw)))
+        st.markdown(f"**Rows:** `~{approx_rows:,}` | **Columns:** `{len(df_raw.columns)}`")
         st.dataframe(df_raw.head(15), use_container_width=True, height=200)
 
         if int(skip_header_rows) != int(st.session_state.get(prev_skip_key, 0)):
@@ -226,14 +256,28 @@ def _render_csv_preview_and_limit_fragment(
         plot_pwr_cols = ["Total_Demand_kW"]
 
     st.subheader("4. Load Profile Chart")
-    fig = create_csv_inspector_figure(
-        df_clean=df_clean,
-        file_name=file_name,
-        selected_power_cols=plot_pwr_cols,
-        total_col="Total_Demand_kW",
-        peak_kw=kpis.peak_kw,
-        grid_limit_kw=grid_limit_kw,
+    fig_cache_key = f"{key_prefix}_preview_fig_cache_{file_name}"
+    fig_sig = (
+        file_name,
+        len(df_clean),
+        tuple(plot_pwr_cols),
+        grid_limit_kw,
+        round(float(kpis.peak_kw), 2),
+        round(float(kpis.total_kwh), 2),
     )
+    cached_fig_entry = st.session_state.get(fig_cache_key)
+    if isinstance(cached_fig_entry, tuple) and len(cached_fig_entry) == 2 and cached_fig_entry[0] == fig_sig:
+        fig = cached_fig_entry[1]
+    else:
+        fig = create_csv_inspector_figure(
+            df_clean=df_clean,
+            file_name=file_name,
+            selected_power_cols=plot_pwr_cols,
+            total_col="Total_Demand_kW",
+            peak_kw=kpis.peak_kw,
+            grid_limit_kw=grid_limit_kw,
+        )
+        st.session_state[fig_cache_key] = (fig_sig, fig)
     st.plotly_chart(
         fig,
         use_container_width=True,
@@ -285,38 +329,52 @@ def render_csv_inspector(key_prefix: str = "csv_inspector") -> None:
     files_to_process: List[Tuple[str, str]] = []
     if uploaded_files:
         st.session_state[f"{key_prefix}_demo_loaded"] = False
-        for f in uploaded_files:
-            fname = getattr(f, "name", "file.csv")
-            if fname.lower().endswith(".zip"):
-                try:
-                    with zipfile.ZipFile(io.BytesIO(f.getvalue())) as z:
-                        for member in z.namelist():
-                            if member.lower().endswith((".csv", ".txt")) and not member.startswith("__MACOSX"):
-                                try:
-                                    raw_bytes = z.read(member)
-                                    # Decode using common encodings
-                                    content = None
-                                    for enc in ["utf-8", "utf-8-sig", "latin1", "cp1252"]:
-                                        try:
-                                            content = raw_bytes.decode(enc)
-                                            break
-                                        except Exception:
-                                            continue
-                                    if content:
-                                        base_member = os.path.basename(member)
-                                        files_to_process.append((base_member or member, content))
-                                except Exception:
-                                    continue
-                except Exception as e:
-                    st.error(f"Error extracting ZIP archive {fname}: {e}")
-            else:
-                try:
-                    content = read_raw_content(f)
-                    files_to_process.append((fname, content))
-                except Exception as e:
-                    st.error(f"Error reading {fname}: {e}")
-        if files_to_process:
-            st.session_state[f"{key_prefix}_cached_files"] = files_to_process
+        upload_sig = tuple(
+            (
+                getattr(f, "name", "file.csv"),
+                getattr(f, "size", 0),
+                getattr(f, "file_id", None),
+            )
+            for f in uploaded_files
+        )
+        cached_sig = st.session_state.get(f"{key_prefix}_upload_sig")
+        cached_files = st.session_state.get(f"{key_prefix}_cached_files")
+        if cached_sig == upload_sig and isinstance(cached_files, list) and cached_files:
+            files_to_process = cached_files
+        else:
+            for f in uploaded_files:
+                fname = getattr(f, "name", "file.csv")
+                if fname.lower().endswith(".zip"):
+                    try:
+                        with zipfile.ZipFile(io.BytesIO(f.getvalue())) as z:
+                            for member in z.namelist():
+                                if member.lower().endswith((".csv", ".txt")) and not member.startswith("__MACOSX"):
+                                    try:
+                                        raw_bytes = z.read(member)
+                                        # Decode using common encodings
+                                        content = None
+                                        for enc in ["utf-8", "utf-8-sig", "latin1", "cp1252"]:
+                                            try:
+                                                content = raw_bytes.decode(enc)
+                                                break
+                                            except Exception:
+                                                continue
+                                        if content:
+                                            base_member = os.path.basename(member)
+                                            files_to_process.append((base_member or member, content))
+                                    except Exception:
+                                        continue
+                    except Exception as e:
+                        st.error(f"Error extracting ZIP archive {fname}: {e}")
+                else:
+                    try:
+                        content = read_raw_content(f)
+                        files_to_process.append((fname, content))
+                    except Exception as e:
+                        st.error(f"Error reading {fname}: {e}")
+            if files_to_process:
+                st.session_state[f"{key_prefix}_cached_files"] = files_to_process
+                st.session_state[f"{key_prefix}_upload_sig"] = upload_sig
     elif is_demo:
         demo_name, demo_content = generate_sample_demo_csv(days=365)
         files_to_process = [(demo_name, demo_content)]
@@ -372,35 +430,24 @@ def render_csv_inspector(key_prefix: str = "csv_inspector") -> None:
 
         # Check if full raw parsed data exists in session state
         raw_cache_key = f"{key_prefix}_raw_df_{file_name}"
+        raw_meta_key = f"{key_prefix}_raw_df_meta_{file_name}"
         calc_cache_key = f"{key_prefix}_calc_data_{file_name}"
+        force_recalc_key = f"{key_prefix}_force_recalc_{file_name}"
+        cur_raw_sig = (current_skip, raw_bundle.get("text_sig"))
 
-        initial_min_date = None
-        initial_max_date = None
+        initial_min_date = raw_bundle.get("preview_min_date")
+        initial_max_date = raw_bundle.get("preview_max_date")
 
         if raw_cache_key in st.session_state and isinstance(st.session_state[raw_cache_key], pd.DataFrame):
             df_cached_full = st.session_state[raw_cache_key]
             if not df_cached_full.empty and "timestamp" in df_cached_full.columns:
                 initial_min_date = df_cached_full["timestamp"].min().date()
                 initial_max_date = df_cached_full["timestamp"].max().date()
-        elif suggested_time and suggested_power:
-            try:
-                df_init = process_load_profile_data(
-                    df_raw=df_raw,
-                    selected_time_cols=[c for c in suggested_time if c in cols],
-                    selected_power_cols=[c for c in suggested_power if c in cols],
-                    selected_unit=suggested_unit,
-                    max_rows=len(df_raw),
-                    dayfirst=default_dayfirst
-                )
-                st.session_state[raw_cache_key] = df_init
-                initial_min_date = df_init["timestamp"].min().date()
-                initial_max_date = df_init["timestamp"].max().date()
-            except Exception:
-                pass
 
-        if initial_min_date is None:
+        if initial_min_date is None or initial_max_date is None:
             initial_min_date = datetime.date(2025, 1, 1)
-            default_span_sec = max(0, (len(df_raw) - 1) * 900)
+            approx_rows = int(raw_bundle.get("approx_rows", len(df_raw)))
+            default_span_sec = max(0, (approx_rows - 1) * 900)
             initial_max_date = (
                 datetime.datetime.combine(initial_min_date, datetime.time(0, 0))
                 + datetime.timedelta(seconds=default_span_sec)
@@ -480,7 +527,9 @@ def render_csv_inspector(key_prefix: str = "csv_inspector") -> None:
 
             submit_calc = st.form_submit_button("Calculate Load Profile & Metrics", icon=":material/calculate:", type="primary", use_container_width=True)
 
-        if submit_calc or calc_cache_key not in st.session_state:
+        is_demo_active = bool(is_demo or st.session_state.get(f"{key_prefix}_demo_loaded"))
+        force_recalc = bool(st.session_state.pop(force_recalc_key, False))
+        if submit_calc or force_recalc or (is_demo_active and calc_cache_key not in st.session_state):
             if not selected_power_cols:
                 st.warning("Please select at least one power column.")
                 continue
@@ -492,15 +541,36 @@ def render_csv_inspector(key_prefix: str = "csv_inspector") -> None:
             try:
                 has_explicit_time = bool(selected_time_cols)
                 if has_explicit_time:
-                    df_full = process_load_profile_data(
-                        df_raw=df_raw,
-                        selected_time_cols=selected_time_cols,
-                        selected_power_cols=selected_power_cols,
-                        selected_unit=selected_unit,
-                        max_rows=len(df_raw),
-                        dayfirst=dayfirst_choice
+                    req_meta = (
+                        cur_raw_sig,
+                        tuple(selected_time_cols),
+                        tuple(selected_power_cols),
+                        selected_unit,
+                        bool(dayfirst_choice),
                     )
-                    st.session_state[raw_cache_key] = df_full
+                    if (
+                        st.session_state.get(raw_meta_key) == req_meta
+                        and isinstance(st.session_state.get(raw_cache_key), pd.DataFrame)
+                        and not st.session_state[raw_cache_key].empty
+                    ):
+                        df_full = st.session_state[raw_cache_key]
+                    else:
+                        needed_cols = list(dict.fromkeys(list(selected_time_cols) + list(selected_power_cols)))
+                        df_full_raw = parse_csv_content(
+                            raw_csv_text,
+                            skiprows=current_skip,
+                            usecols=needed_cols if needed_cols else None,
+                        )
+                        df_full = process_load_profile_data(
+                            df_raw=df_full_raw,
+                            selected_time_cols=selected_time_cols,
+                            selected_power_cols=selected_power_cols,
+                            selected_unit=selected_unit,
+                            max_rows=len(df_full_raw),
+                            dayfirst=dayfirst_choice
+                        )
+                        st.session_state[raw_cache_key] = df_full
+                        st.session_state[raw_meta_key] = req_meta
                     min_full = df_full["timestamp"].min().date()
                     max_full = df_full["timestamp"].max().date()
                     if start_date and end_date:
@@ -509,7 +579,11 @@ def render_csv_inspector(key_prefix: str = "csv_inspector") -> None:
                     else:
                         df_clean = df_full
                 else:
-                    df_synth = df_raw.copy()
+                    df_synth = parse_csv_content(
+                        raw_csv_text,
+                        skiprows=current_skip,
+                        usecols=list(dict.fromkeys(list(selected_power_cols))) if selected_power_cols else None,
+                    )
                     eff_start = start_date or datetime.date(2025, 1, 1)
                     n_rows_s = len(df_synth)
                     default_end = (
@@ -619,6 +693,12 @@ def render_csv_inspector(key_prefix: str = "csv_inspector") -> None:
                 continue
 
         cached = st.session_state.get(calc_cache_key)
+        if not cached:
+            st.info(
+                ":material/tune: Confirm your **Timestamp Column(s)**, **Power / Meter Column(s)**, **Unit Conversion**, "
+                "and **Date Filter** above, then click **Calculate Load Profile & Metrics** to load and analyze the dataset."
+            )
+            continue
         if cached:
             df_clean = cached["df_clean"]
             df_full = cached.get("df_full", df_clean)
@@ -699,6 +779,7 @@ def render_csv_inspector(key_prefix: str = "csv_inspector") -> None:
                             f"{key_prefix}_start_date_{file_name}": trim_s,
                             f"{key_prefix}_end_date_{file_name}": trim_e,
                         }
+                        st.session_state[force_recalc_key] = True
                         st.session_state.pop(calc_cache_key, None)
                         st.rerun()
 

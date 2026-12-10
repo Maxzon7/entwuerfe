@@ -95,19 +95,84 @@ def sniff_delimiter_and_decimal(lines: List[str]) -> Tuple[str, str]:
     return ',', '.'
 
 
-def parse_csv_content(content: str, skiprows: int = 0) -> pd.DataFrame:
+def _read_csv_fast(
+    trimmed_content: str,
+    sep: Optional[str],
+    dec: str,
+    header: Any = "infer",
+    nrows: Optional[int] = None,
+    usecols: Optional[Any] = None,
+) -> pd.DataFrame:
+    """Reads CSV using the fast C engine for standard delimiters, falling back to Python."""
+    kwargs: dict = {"header": header}
+    if nrows is not None:
+        kwargs["nrows"] = int(nrows)
+    if usecols is not None:
+        kwargs["usecols"] = usecols
+
+    if sep is None:
+        return pd.read_csv(StringIO(trimmed_content), sep=None, engine="python", **kwargs)
+    if sep == r"\s+":
+        return pd.read_csv(StringIO(trimmed_content), sep=r"\s+", decimal=dec, engine="python", **kwargs)
+    try:
+        return pd.read_csv(
+            StringIO(trimmed_content),
+            sep=sep,
+            decimal=dec,
+            engine="c",
+            low_memory=False,
+            **kwargs,
+        )
+    except Exception:
+        return pd.read_csv(
+            StringIO(trimmed_content),
+            sep=sep,
+            decimal=dec,
+            engine="python",
+            **kwargs,
+        )
+
+
+def _resolve_headerless_usecols(usecols: Optional[List[str]]) -> Optional[List[int]]:
+    """Converts `['Col_2', 'Col_3']` column names to 0-based integer indices for `header=None`."""
+    if not usecols:
+        return None
+    indices: List[int] = []
+    for col in usecols:
+        s = str(col)
+        if s.startswith("Col_") and s[4:].isdigit():
+            idx = int(s[4:]) - 1
+            if idx >= 0:
+                indices.append(idx)
+                continue
+        return None
+    return sorted(set(indices)) if indices else None
+
+
+def parse_csv_content(
+    content: str,
+    skiprows: int = 0,
+    nrows: Optional[int] = None,
+    usecols: Optional[List[str]] = None,
+) -> pd.DataFrame:
     """
     Robustly parses string CSV content into a pandas DataFrame, trying multiple delimiter
     and decimal strategies to prevent ParserError on European/international datasets.
     """
-    lines = content.strip().splitlines()
-    if skiprows > 0 and len(lines) > skiprows:
-        lines = lines[skiprows:]
-        trimmed_content = "\n".join(lines)
+    if skiprows > 0:
+        lines = content.strip().splitlines()
+        if len(lines) > skiprows:
+            lines = lines[skiprows:]
+            trimmed_content = "\n".join(lines)
+            sniff_lines = lines[:45]
+        else:
+            trimmed_content = content
+            sniff_lines = lines[:45]
     else:
         trimmed_content = content
+        sniff_lines = [ln.rstrip("\r") for ln in content.lstrip().split("\n", 45)[:45]]
 
-    best_sep, best_dec = sniff_delimiter_and_decimal(lines)
+    best_sep, best_dec = sniff_delimiter_and_decimal(sniff_lines)
     candidates = [
         (best_sep, best_dec),
         (';', ','),
@@ -129,31 +194,103 @@ def parse_csv_content(content: str, skiprows: int = 0) -> pd.DataFrame:
             seen.add(pair)
             unique_candidates.append(pair)
 
+    headerless_idx_cols = _resolve_headerless_usecols(usecols)
+    first_sniff_has_date = bool(
+        sniff_lines and re.search(r'\d{2}[./-]\d{2}[./-]\d{2,4}', str(sniff_lines[0]))
+    )
+
     last_error = None
     for sep, dec in unique_candidates:
         try:
-            if sep is None:
-                df = pd.read_csv(StringIO(trimmed_content), sep=None, engine='python')
-            elif sep == r'\s+':
-                df = pd.read_csv(StringIO(trimmed_content), sep=r'\s+', decimal=dec, engine='python')
-            else:
-                df = pd.read_csv(StringIO(trimmed_content), sep=sep, decimal=dec, engine='python')
+            if first_sniff_has_date:
+                df = _read_csv_fast(
+                    trimmed_content,
+                    sep=sep,
+                    dec=dec,
+                    header=None,
+                    nrows=nrows,
+                    usecols=headerless_idx_cols,
+                )
+                if df is not None and not df.empty and len(df.columns) >= 1:
+                    df.columns = [f"Col_{int(c) + 1}" if isinstance(c, (int, np.integer)) else f"Col_{i+1}" for i, c in enumerate(df.columns)]
+                    return df
+
+            df = _read_csv_fast(
+                trimmed_content,
+                sep=sep,
+                dec=dec,
+                header="infer",
+                nrows=nrows,
+                usecols=usecols,
+            )
 
             if df is not None and not df.empty and len(df.columns) >= 1:
                 cols = list(df.columns)
                 has_date_in_header = any(bool(re.search(r'\d{2}[./-]\d{2}[./-]\d{2,4}', str(c))) for c in cols)
                 if has_date_in_header:
-                    df = pd.read_csv(StringIO(trimmed_content), sep=sep, decimal=dec, header=None, engine='python')
-                    df.columns = [f"Col_{i+1}" for i in range(len(df.columns))]
+                    df = _read_csv_fast(
+                        trimmed_content,
+                        sep=sep,
+                        dec=dec,
+                        header=None,
+                        nrows=nrows,
+                        usecols=headerless_idx_cols,
+                    )
+                    df.columns = [f"Col_{int(c) + 1}" if isinstance(c, (int, np.integer)) else f"Col_{i+1}" for i, c in enumerate(df.columns)]
                 return df
         except Exception as e:
             last_error = e
             continue
 
+    # Fallback without usecols in case selected columns differed across malformed lines
+    if usecols is not None:
+        return parse_csv_content(content, skiprows=skiprows, nrows=nrows, usecols=None)
+
     try:
-        return pd.read_csv(StringIO(trimmed_content), sep=best_sep, decimal=best_dec, on_bad_lines='skip', engine='python')
+        return pd.read_csv(StringIO(trimmed_content), sep=best_sep, decimal=best_dec, nrows=nrows, on_bad_lines='skip', engine='python')
     except Exception:
         raise last_error if last_error else RuntimeError("Failed to parse CSV content.")
+
+
+def parse_csv_preview(
+    content: str,
+    skiprows: int = 0,
+    preview_rows: int = 50,
+) -> Tuple[pd.DataFrame, Optional[pd.DataFrame], int]:
+    """
+    Fast O(1) preview parser reading only the first `preview_rows` rows and the last
+    non-empty row so UI column mapping and date-range bounds populate instantaneously
+    without parsing the entire file.
+    Returns `(df_preview, df_last_row, approx_row_count)`.
+    """
+    df_preview = parse_csv_content(content, skiprows=skiprows, nrows=max(1, int(preview_rows)))
+    approx_rows = max(len(df_preview), content.count("\n") - max(0, int(skiprows)))
+
+    df_last: Optional[pd.DataFrame] = None
+    try:
+        stripped = content.rstrip()
+        if stripped:
+            last_nl = stripped.rfind("\n")
+            last_line = stripped[last_nl + 1 :].strip() if last_nl >= 0 else stripped.strip()
+            if last_line:
+                cols = list(df_preview.columns)
+                is_col_synthetic = bool(cols) and all(str(c).startswith("Col_") and str(c)[4:].isdigit() for c in cols)
+                if is_col_synthetic:
+                    cand_last = parse_csv_content(last_line, skiprows=0, nrows=1)
+                    if len(cand_last.columns) == len(cols):
+                        cand_last.columns = cols
+                        df_last = cand_last
+                else:
+                    head_lines = [ln.rstrip("\r") for ln in content.lstrip().split("\n", int(skiprows) + 2)]
+                    header_line = head_lines[int(skiprows)].strip() if len(head_lines) > int(skiprows) else ""
+                    if header_line and header_line != last_line:
+                        cand_last = parse_csv_content(f"{header_line}\n{last_line}", skiprows=0, nrows=1)
+                        if len(cand_last.columns) == len(cols):
+                            df_last = cand_last
+    except Exception:
+        df_last = None
+
+    return df_preview, df_last, int(approx_rows)
 
 
 def detect_suggested_columns(df: pd.DataFrame) -> Tuple[List[str], List[str], str]:
@@ -241,10 +378,18 @@ def detect_suggested_columns(df: pd.DataFrame) -> Tuple[List[str], List[str], st
         c_clean = str(c).strip().lower()
         if any(u in c_clean for u in UNIT_SYNONYMS):
             continue
-        # Check if column is numeric
-        col_clean_str = df[c].astype(str).str.replace(' ', '').str.replace(',', '.')
+        col_s = df[c]
+        if pd.api.types.is_numeric_dtype(col_s):
+            if col_s.notna().sum() > (0.4 * len(df)):
+                power_cols.append(c)
+            continue
+        # Sample up to 250 non-null rows for string-based numeric detection
+        sample_s = col_s.dropna().head(250)
+        if sample_s.empty:
+            continue
+        col_clean_str = sample_s.astype(str).str.replace(' ', '', regex=False).str.replace(',', '.', regex=False)
         valid_numeric = pd.to_numeric(col_clean_str, errors='coerce').notnull().sum()
-        if valid_numeric > (0.4 * len(df)):
+        if valid_numeric > (0.4 * len(sample_s)):
             power_cols.append(c)
 
     return time_cols, power_cols, suggested_unit

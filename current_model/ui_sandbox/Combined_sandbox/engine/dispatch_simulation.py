@@ -444,6 +444,41 @@ def _execute_coupled_dispatch_arrays(
     )
     rule1_battery_first = rules_cfg.rule1_peak_priority == "battery_first"
 
+    if not enable_bess and not enable_gen:
+        zeros_f64 = np.zeros(n_steps, dtype=np.float64)
+        zeros_bool = np.zeros(n_steps, dtype=bool)
+        rem_load_arr = np.asarray(rem_load_after_solar_kw, dtype=np.float64)
+        surplus_arr = np.asarray(solar_surplus_kw, dtype=np.float64)
+        solar_export_kw = np.where(gaps, 0.0, surplus_arr)
+        grid_import_kw = np.where(
+            gaps,
+            0.0,
+            np.where(
+                (rem_load_arr > grid_limit_kw) & (rem_load_arr <= grid_limit_kw + 1e-4),
+                grid_limit_kw,
+                rem_load_arr,
+            ),
+        )
+        raw_unmet_kw = np.maximum(0.0, grid_import_kw - grid_limit_kw)
+        unmet_overload_kw = np.where(gaps | (raw_unmet_kw <= 1e-4), 0.0, raw_unmet_kw)
+        return {
+            "solar_export_kw": solar_export_kw,
+            "bess_charge_solar_kw": zeros_f64,
+            "bess_charge_grid_kw": zeros_f64,
+            "bess_charge_gen_kw": zeros_f64,
+            "bess_discharge_kw": zeros_f64,
+            "bess_energy_kwh": zeros_f64,
+            "bess_soc_pct": zeros_f64,
+            "bess_discharge_from_solar_kwh_acc": 0.0,
+            "gen_output_kw": zeros_f64,
+            "gen_to_load_kw": zeros_f64,
+            "gen_to_bess_kw": zeros_f64,
+            "gen_fuel_step": zeros_f64,
+            "gen_running_mask": zeros_bool,
+            "grid_import_kw": grid_import_kw,
+            "unmet_overload_kw": unmet_overload_kw,
+        }
+
     init_e_kwh = e_max_kwh if enable_bess else 0.0
     init_solar_e_kwh = 0.0
 
@@ -588,7 +623,7 @@ def _calibrate_coupled_bess_capacity_kwh(
 
     best_kwh = hi
     for _ in range(24):
-        if (hi - lo) < 0.05:
+        if (hi - lo) < 0.25:
             break
         mid = 0.5 * (lo + hi)
         if _is_zero_overload(mid):
@@ -656,19 +691,23 @@ def simulate_combined_system_dispatch(
     w_year = int(getattr(system_cfg, "solar_weather_year", 2025) or 2025)
     sol_tech = str(getattr(system_cfg, "solar_technology", "TOPCon") or "TOPCon")
     sol_temp_coeff = getattr(system_cfg, "solar_temp_coeff_pct_c", None)
-    unit_solar_kw, spec_yield, solar_src_label = get_unit_solar_generation_profile(
-        latitude=system_cfg.latitude,
-        longitude=system_cfg.longitude,
-        tilt_deg=system_cfg.tilt_deg,
-        azimuth_deg=azim,
-        dc_ac_ratio=system_cfg.dc_ac_ratio,
-        weather_mode=w_mode,
-        selected_year=w_year,
-        technology_preset=sol_tech,
-        temp_coefficient_pct_c=sol_temp_coeff,
-    )
-    unit_solar_kw = slice_unit_solar_to_timestamps(unit_solar_kw, timestamps, n_steps)
-    eff_spec_yield = max(1.0, float(np.sum(unit_solar_kw) * dt)) if (not is_full_year and n_steps > 0) else spec_yield
+    if system_cfg.enable_solar:
+        unit_solar_kw, spec_yield, solar_src_label = get_unit_solar_generation_profile(
+            latitude=system_cfg.latitude,
+            longitude=system_cfg.longitude,
+            tilt_deg=system_cfg.tilt_deg,
+            azimuth_deg=azim,
+            dc_ac_ratio=system_cfg.dc_ac_ratio,
+            weather_mode=w_mode,
+            selected_year=w_year,
+            technology_preset=sol_tech,
+            temp_coefficient_pct_c=sol_temp_coeff,
+        )
+        unit_solar_kw = slice_unit_solar_to_timestamps(unit_solar_kw, timestamps, n_steps)
+        eff_spec_yield = max(1.0, float(np.sum(unit_solar_kw) * dt)) if (not is_full_year and n_steps > 0) else spec_yield
+    else:
+        eff_spec_yield = 1000.0
+        solar_src_label = "Solar Disabled"
 
     solar_derivation = derive_solar_sizing_and_formula(
         annual_consumption_kwh=annual_consumption_kwh,

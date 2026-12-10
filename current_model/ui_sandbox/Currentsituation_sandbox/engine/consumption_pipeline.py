@@ -102,12 +102,18 @@ def normalize_load_profile_2025(
     
     # Identify or extract power column
     if power_col and power_col in df.columns:
-        p_series = pd.to_numeric(
-            df[power_col].astype(str).str.replace(" ", "").str.replace(",", "."),
-            errors="coerce"
-        ).fillna(0.0)
+        if pd.api.types.is_numeric_dtype(df[power_col]):
+            p_series = df[power_col].fillna(0.0)
+        else:
+            p_series = pd.to_numeric(
+                df[power_col].astype(str).str.replace(" ", "", regex=False).str.replace(",", ".", regex=False),
+                errors="coerce"
+            ).fillna(0.0)
     elif "Total_Demand_kW" in df.columns:
-        p_series = pd.to_numeric(df["Total_Demand_kW"], errors="coerce").fillna(0.0)
+        if pd.api.types.is_numeric_dtype(df["Total_Demand_kW"]):
+            p_series = df["Total_Demand_kW"].fillna(0.0)
+        else:
+            p_series = pd.to_numeric(df["Total_Demand_kW"], errors="coerce").fillna(0.0)
     else:
         # Fallback to numeric columns
         num_cols = df.select_dtypes(include=[np.number]).columns
@@ -119,9 +125,9 @@ def normalize_load_profile_2025(
     # Timestamp alignment
     ts_series = None
     if time_col and time_col in df.columns:
-        ts_series = pd.to_datetime(df[time_col], errors="coerce")
+        ts_series = df[time_col] if pd.api.types.is_datetime64_any_dtype(df[time_col]) else pd.to_datetime(df[time_col], errors="coerce")
     elif "timestamp" in df.columns:
-        ts_series = pd.to_datetime(df["timestamp"], errors="coerce")
+        ts_series = df["timestamp"] if pd.api.types.is_datetime64_any_dtype(df["timestamp"]) else pd.to_datetime(df["timestamp"], errors="coerce")
 
     is_gap_mask = np.zeros(total_expected_steps, dtype=bool)
     active_start_ts: Optional[pd.Timestamp] = ref_index[0]
@@ -162,14 +168,21 @@ def normalize_load_profile_2025(
             temp_df = temp_df[(temp_df.index >= ref_index[0]) & (temp_df.index <= ref_index[-1])]
             temp_df = temp_df[~temp_df.index.duplicated(keep="last")].sort_index()
         elif first_year != 2025:
-            # Shift timestamps by year delta
-            try:
-                temp_df.index = temp_df.index.map(lambda dt: dt.replace(year=2025))
-            except Exception:
-                # In case of leap day Feb 29
-                temp_df.index = temp_df.index.map(
-                    lambda dt: dt.replace(year=2025, day=28) if (dt.month == 2 and dt.day == 29) else dt.replace(year=2025)
+            # Shift timestamps to 2025 in vectorized fashion (clamping Feb 29 -> Feb 28)
+            idx_cur = temp_df.index
+            clamped_day = np.where((idx_cur.month == 2) & (idx_cur.day == 29), 28, idx_cur.day)
+            temp_df.index = pd.DatetimeIndex(
+                pd.to_datetime(
+                    {
+                        "year": 2025,
+                        "month": idx_cur.month,
+                        "day": clamped_day,
+                        "hour": idx_cur.hour,
+                        "minute": idx_cur.minute,
+                        "second": idx_cur.second,
+                    }
                 )
+            )
             temp_df = temp_df[~temp_df.index.duplicated(keep="last")].sort_index()
 
         # Detect measurement gaps in recorded timeseries (gaps > 1.0 hour)
@@ -203,7 +216,7 @@ def normalize_load_profile_2025(
         # Strictly avoid linear interpolation across data gaps:
         # Only allow micro-interpolation for isolated single/double missing points (limit=2 steps / <= 30 min)
         micro_interp = reindexed.interpolate(method="linear", limit=2)
-        aligned_power = micro_interp.to_numpy(dtype=float)
+        aligned_power = micro_interp.to_numpy(dtype=float, copy=True)
         # Force all detected gap intervals to 0.0 kW (neutralized)
         aligned_power[is_gap_mask] = 0.0
         aligned_power = np.nan_to_num(aligned_power, nan=0.0)

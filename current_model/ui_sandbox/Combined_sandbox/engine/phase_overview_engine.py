@@ -81,70 +81,105 @@ def _build_unified_rows(
     rows: List[Dict[str, Any]] = []
 
     if not excess_res.events_df.empty:
-        for _, r in excess_res.events_df.iterrows():
+        df_e = excess_res.events_df
+        for p_num, s_str, e_str, dur_h, exc_kwh, pk_exc, avg_exc, pk_load, g_lim in zip(
+            df_e["Phase #"].tolist(),
+            df_e["Start"].tolist(),
+            df_e["End"].tolist(),
+            df_e["Duration (h)"].tolist(),
+            df_e["Excess Energy (kWh)"].tolist(),
+            df_e["Peak Excess (kW)"].tolist(),
+            df_e["Avg Excess (kW)"].tolist(),
+            df_e["Peak Facility Load (kW)"].tolist(),
+            df_e["Grid Limit (kW)"].tolist(),
+        ):
             rows.append(
                 {
-                    "Phase ID": f"GE-{int(r['Phase #'])}",
+                    "Phase ID": f"GE-{int(p_num)}",
                     "Type": "Grid Excess",
-                    "Start": str(r["Start"]),
-                    "End": str(r["End"]),
-                    "Duration (h)": float(r["Duration (h)"]),
-                    "Energy (kWh)": float(r["Excess Energy (kWh)"]),
-                    "Peak Power (kW)": float(r["Peak Excess (kW)"]),
-                    "Avg Power (kW)": float(r["Avg Excess (kW)"]),
+                    "Start": str(s_str),
+                    "End": str(e_str),
+                    "Duration (h)": float(dur_h),
+                    "Energy (kWh)": float(exc_kwh),
+                    "Peak Power (kW)": float(pk_exc),
+                    "Avg Power (kW)": float(avg_exc),
                     "Details / Context": (
-                        f"Peak Load {fmt_num(float(r['Peak Facility Load (kW)']), 1)} kW "
-                        f"vs. {fmt_num(float(r['Grid Limit (kW)']), 0)} kW Limit"
+                        f"Peak Load {fmt_num(float(pk_load), 1)} kW "
+                        f"vs. {fmt_num(float(g_lim), 0)} kW Limit"
                     ),
                 }
             )
 
     if not solar_res.events_df.empty:
-        for _, r in solar_res.events_df.iterrows():
-            dur_h = float(r["Daylight (h)"])
-            prod_kwh = float(r["Solar Production AC (kWh)"])
-            dir_kwh = float(r["Solar Direct (kWh)"])
+        df_s = solar_res.events_df
+        for p_num, s_str, e_str, dur_h_raw, prod_kwh_raw, dir_kwh_raw, pk_ac, util_split in zip(
+            df_s["Phase #"].tolist(),
+            df_s["Start"].tolist(),
+            df_s["End"].tolist(),
+            df_s["Daylight (h)"].tolist(),
+            df_s["Solar Production AC (kWh)"].tolist(),
+            df_s["Solar Direct (kWh)"].tolist(),
+            df_s["Peak AC (kW)"].tolist(),
+            df_s["Utilization / Split"].tolist(),
+        ):
+            dur_h = float(dur_h_raw)
+            prod_kwh = float(prod_kwh_raw)
+            dir_kwh = float(dir_kwh_raw)
             rows.append(
                 {
-                    "Phase ID": f"PV-{int(r['Phase #'])}",
+                    "Phase ID": f"PV-{int(p_num)}",
                     "Type": "Solar Production",
-                    "Start": str(r["Start"]),
-                    "End": str(r["End"]),
+                    "Start": str(s_str),
+                    "End": str(e_str),
                     "Duration (h)": dur_h,
                     "Energy (kWh)": prod_kwh,
-                    "Peak Power (kW)": float(r["Peak AC (kW)"]),
+                    "Peak Power (kW)": float(pk_ac),
                     "Avg Power (kW)": round(prod_kwh / max(dur_h, 0.25), 1),
-                    "Details / Context": f"{r['Utilization / Split']} | Direct {fmt_num(dir_kwh, 0)} kWh",
+                    "Details / Context": f"{util_split} | Direct {fmt_num(dir_kwh, 0)} kWh",
                 }
             )
 
     if not bess_res.events_df.empty:
-        for _, r in bess_res.events_df.iterrows():
-            b_type = str(r["Type"])
+        df_b = bess_res.events_df
+        for p_num, b_type_raw, s_str, e_str, dur_h, e_ac, pk_p, avg_p, soc_s, soc_e, soc_d, chg_role in zip(
+            df_b["Phase #"].tolist(),
+            df_b["Type"].tolist(),
+            df_b["Start"].tolist(),
+            df_b["End"].tolist(),
+            df_b["Duration (h)"].tolist(),
+            df_b["Energy AC (kWh)"].tolist(),
+            df_b["Peak Power (kW)"].tolist(),
+            df_b["Avg Power (kW)"].tolist(),
+            df_b["Start SoC (%)"].tolist(),
+            df_b["End SoC (%)"].tolist(),
+            df_b["SoC Delta (%)"].tolist(),
+            df_b["Charge Source / Role"].tolist(),
+        ):
+            b_type = str(b_type_raw)
             if b_type == "Discharge":
                 p_type = "Battery Discharge"
-                pid = f"BD-{int(r['Phase #'])}"
+                pid = f"BD-{int(p_num)}"
                 ctx = (
-                    f"SoC {fmt_num(float(r['Start SoC (%)']), 1)}% -> "
-                    f"{fmt_num(float(r['End SoC (%)']), 1)}% ({fmt_num(float(r['SoC Delta (%)']), 1)}%)"
+                    f"SoC {fmt_num(float(soc_s), 1)}% -> "
+                    f"{fmt_num(float(soc_e), 1)}% ({fmt_num(float(soc_d), 1)}%)"
                 )
             else:
                 p_type = "Battery Charge"
-                pid = f"BC-{int(r['Phase #'])}"
+                pid = f"BC-{int(p_num)}"
                 ctx = (
-                    f"{r['Charge Source / Role']} | "
-                    f"SoC {fmt_num(float(r['Start SoC (%)']), 1)}% -> {fmt_num(float(r['End SoC (%)']), 1)}%"
+                    f"{chg_role} | "
+                    f"SoC {fmt_num(float(soc_s), 1)}% -> {fmt_num(float(soc_e), 1)}%"
                 )
             rows.append(
                 {
                     "Phase ID": pid,
                     "Type": p_type,
-                    "Start": str(r["Start"]),
-                    "End": str(r["End"]),
-                    "Duration (h)": float(r["Duration (h)"]),
-                    "Energy (kWh)": float(r["Energy AC (kWh)"]),
-                    "Peak Power (kW)": float(r["Peak Power (kW)"]),
-                    "Avg Power (kW)": float(r["Avg Power (kW)"]),
+                    "Start": str(s_str),
+                    "End": str(e_str),
+                    "Duration (h)": float(dur_h),
+                    "Energy (kWh)": float(e_ac),
+                    "Peak Power (kW)": float(pk_p),
+                    "Avg Power (kW)": float(avg_p),
                     "Details / Context": ctx,
                 }
             )

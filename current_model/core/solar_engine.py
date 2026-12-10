@@ -101,78 +101,71 @@ def calculate_solar_position_and_poa(
 
     Returns: (poa_arr, solar_elevations_deg)
     """
-    n_points = len(timestamps)
-    poa_arr = np.zeros(n_points, dtype=float)
-    elev_arr = np.zeros(n_points, dtype=float)
+    ts_idx = pd.DatetimeIndex(timestamps)
+    n_points = len(ts_idx)
+    if n_points == 0:
+        return np.zeros(0, dtype=float), np.zeros(0, dtype=float)
 
     lat_rad = math.radians(latitude)
     tilt_rad = math.radians(tilt_deg)
     surf_az_rad = math.radians(azimuth_deg)
     cos_tilt = math.cos(tilt_rad)
     sin_tilt = math.sin(tilt_rad)
+    sin_half_tilt_cubed = math.sin(tilt_rad / 2.0) ** 3
+    cos_85 = math.cos(math.radians(85.0))
 
-    for i, ts in enumerate(timestamps):
-        day_of_year = ts.dayofyear
-        hour_fraction = ts.hour + ts.minute / 60.0 + ts.second / 3600.0
+    day_of_year = ts_idx.dayofyear.to_numpy(dtype=np.float64)
+    hour_fraction = (
+        ts_idx.hour.to_numpy(dtype=np.float64)
+        + ts_idx.minute.to_numpy(dtype=np.float64) / 60.0
+        + ts_idx.second.to_numpy(dtype=np.float64) / 3600.0
+    )
 
-        # Solar declination angle
-        declination = 23.45 * math.sin(math.radians(360.0 / 365.0 * (284 + day_of_year)))
-        dec_rad = math.radians(declination)
+    declination = 23.45 * np.sin(np.radians(360.0 / 365.0 * (284.0 + day_of_year)))
+    dec_rad = np.radians(declination)
+    ha_rad = np.radians(15.0 * (hour_fraction - 12.0))
 
-        # Solar hour angle (12:00 = 0°)
-        hour_angle = 15.0 * (hour_fraction - 12.0)
-        ha_rad = math.radians(hour_angle)
+    sin_elev = math.sin(lat_rad) * np.sin(dec_rad) + math.cos(lat_rad) * np.cos(dec_rad) * np.cos(ha_rad)
+    elev_arr = np.degrees(np.arcsin(np.clip(sin_elev, -1.0, 1.0)))
 
-        # Solar elevation
-        sin_elev = math.sin(lat_rad) * math.sin(dec_rad) + math.cos(lat_rad) * math.cos(dec_rad) * math.cos(ha_rad)
-        solar_elevation = math.degrees(math.asin(max(-1.0, min(1.0, sin_elev))))
-        elev_arr[i] = solar_elevation
+    ghi = np.maximum(0.0, np.asarray(ghi_arr, dtype=np.float64))
+    dni = np.maximum(0.0, np.asarray(dni_arr, dtype=np.float64))
+    dhi = np.maximum(0.0, np.asarray(dhi_arr, dtype=np.float64))
 
-        ghi = max(0.0, float(ghi_arr[i]))
-        dni = max(0.0, float(dni_arr[i]))
-        dhi = max(0.0, float(dhi_arr[i]))
+    day_mask = (elev_arr > 0.05) & (ghi > 0.0)
+    poa_arr = np.zeros(n_points, dtype=np.float64)
+    if not np.any(day_mask):
+        return poa_arr, elev_arr
 
-        if solar_elevation <= 0.05 or ghi <= 0.0:
-            poa_arr[i] = 0.0
-            continue
+    zenith_rad = np.radians(np.maximum(0.01, 90.0 - elev_arr[day_mask]))
+    cos_zenith = np.cos(zenith_rad)
+    sin_zenith = np.sin(zenith_rad)
 
-        zenith_rad = math.radians(max(0.01, 90.0 - solar_elevation))
-        cos_zenith = math.cos(zenith_rad)
+    dec_d = dec_rad[day_mask]
+    ha_d = ha_rad[day_mask]
+    elev_d_rad = np.radians(elev_arr[day_mask])
+    cos_az = (np.sin(dec_d) * math.cos(lat_rad) - np.cos(dec_d) * math.sin(lat_rad) * np.cos(ha_d)) / np.maximum(1e-4, np.cos(elev_d_rad))
+    sol_az_rad = np.arccos(np.clip(cos_az, -1.0, 1.0))
+    sol_az_rad = np.where(np.sin(ha_d) > 0.0, 2.0 * math.pi - sol_az_rad, sol_az_rad)
 
-        # Solar azimuth calculation
-        cos_az = (math.sin(dec_rad) * math.cos(lat_rad) - math.cos(dec_rad) * math.sin(lat_rad) * math.cos(ha_rad)) / max(1e-4, math.cos(math.radians(solar_elevation)))
-        cos_az = max(-1.0, min(1.0, cos_az))
-        sol_az_rad = math.acos(cos_az)
-        if math.sin(ha_rad) > 0:
-            sol_az_rad = 2.0 * math.pi - sol_az_rad
+    cos_inc = cos_zenith * cos_tilt + sin_zenith * sin_tilt * np.cos(sol_az_rad - surf_az_rad)
+    cos_inc_clamped = np.maximum(0.0, cos_inc)
 
-        # Angle of incidence theta on tilted surface
-        cos_inc = cos_zenith * cos_tilt + math.sin(zenith_rad) * sin_tilt * math.cos(sol_az_rad - surf_az_rad)
-        cos_inc_clamped = max(0.0, cos_inc)
+    e_0 = 1367.0 * (1.0 + 0.033 * np.cos(np.radians(360.0 * day_of_year[day_mask] / 365.0)))
+    anisotropy_index = np.clip(dni[day_mask] / np.maximum(1e-2, e_0), 0.0, 1.0)
+    r_b = cos_inc_clamped / np.maximum(cos_85, cos_zenith)
 
-        # Extraterrestrial normal irradiance
-        e_0 = 1367.0 * (1.0 + 0.033 * math.cos(math.radians(360.0 * day_of_year / 365.0)))
-        anisotropy_index = min(1.0, max(0.0, dni / max(1e-2, e_0)))
+    i_beam = dni[day_mask] * cos_inc_clamped
+    ghi_d = ghi[day_mask]
+    dhi_d = dhi[day_mask]
+    f_mod = np.where(ghi_d > 0.0, 1.0 - (dhi_d / np.maximum(1e-2, ghi_d)) ** 2, 0.0)
+    i_diffuse = dhi_d * (
+        anisotropy_index * r_b +
+        (1.0 - anisotropy_index) * ((1.0 + cos_tilt) / 2.0) * (1.0 + f_mod * sin_half_tilt_cubed)
+    )
+    i_ground = ghi_d * albedo * ((1.0 - cos_tilt) / 2.0)
 
-        # Beam tilt factor R_b
-        r_b = cos_inc_clamped / max(math.cos(math.radians(85.0)), cos_zenith)
-
-        # Direct beam on plane of array
-        i_beam = dni * cos_inc_clamped
-
-        # Diffuse sky component with circumsolar & horizon brightening (Klucher / Hay-Davies model)
-        f_mod = 1.0 - (dhi / max(1e-2, ghi)) ** 2 if ghi > 0 else 0.0
-        i_diffuse = dhi * (
-            anisotropy_index * r_b +
-            (1.0 - anisotropy_index) * ((1.0 + cos_tilt) / 2.0) * (1.0 + f_mod * (math.sin(tilt_rad / 2.0) ** 3))
-        )
-
-        # Ground-reflected diffuse component with albedo
-        i_ground = ghi * albedo * ((1.0 - cos_tilt) / 2.0)
-
-        poa_total = max(0.0, i_beam + i_diffuse + i_ground)
-        poa_arr[i] = round(poa_total, 2)
-
+    poa_arr[day_mask] = np.round(np.maximum(0.0, i_beam + i_diffuse + i_ground), 2)
     return poa_arr, elev_arr
 
 
@@ -194,46 +187,43 @@ def generate_synthetic_solar_weather(
 
     is_south = (latitude < 0)
     base_temp = 16.0 - abs(latitude) * 0.2
-
-    ghi_arr = np.zeros(n_points, dtype=float)
-    dni_arr = np.zeros(n_points, dtype=float)
-    dhi_arr = np.zeros(n_points, dtype=float)
-    temp_arr = np.zeros(n_points, dtype=float)
-
     lat_rad = math.radians(latitude)
 
-    for i, ts in enumerate(timestamps):
-        day_of_year = ts.dayofyear
-        hour_fraction = ts.hour + ts.minute / 60.0 + ts.second / 3600.0
+    day_of_year = timestamps.dayofyear.to_numpy(dtype=np.float64)
+    hour_fraction = (
+        timestamps.hour.to_numpy(dtype=np.float64)
+        + timestamps.minute.to_numpy(dtype=np.float64) / 60.0
+        + timestamps.second.to_numpy(dtype=np.float64) / 3600.0
+    )
 
-        declination = 23.45 * math.sin(math.radians(360.0 / 365.0 * (284 + day_of_year)))
-        dec_rad = math.radians(declination)
-        ha_rad = math.radians(15.0 * (hour_fraction - 12.0))
+    declination = 23.45 * np.sin(np.radians(360.0 / 365.0 * (284.0 + day_of_year)))
+    dec_rad = np.radians(declination)
+    ha_rad = np.radians(15.0 * (hour_fraction - 12.0))
 
-        sin_elev = math.sin(lat_rad) * math.sin(dec_rad) + math.cos(lat_rad) * math.cos(dec_rad) * math.cos(ha_rad)
-        solar_elevation_deg = math.degrees(math.asin(max(-1.0, min(1.0, sin_elev))))
+    sin_elev = math.sin(lat_rad) * np.sin(dec_rad) + math.cos(lat_rad) * np.cos(dec_rad) * np.cos(ha_rad)
+    solar_elevation_deg = np.degrees(np.arcsin(np.clip(sin_elev, -1.0, 1.0)))
 
-        if solar_elevation_deg > 0.0:
-            zenith_rad = math.radians(90.0 - solar_elevation_deg)
-            cos_zenith = math.cos(zenith_rad)
-            e_0 = 1367.0 * (1.0 + 0.033 * math.cos(math.radians(360.0 * day_of_year / 365.0)))
+    ghi_arr = np.zeros(n_points, dtype=np.float64)
+    dni_arr = np.zeros(n_points, dtype=np.float64)
+    dhi_arr = np.zeros(n_points, dtype=np.float64)
 
-            # Clear sky GHI (Haurwitz model approximation)
-            ghi = max(0.0, 1098.0 * cos_zenith * math.exp(-0.057 / max(0.05, cos_zenith)))
-            ghi = min(ghi, e_0 * cos_zenith)
+    sun_up = solar_elevation_deg > 0.0
+    if np.any(sun_up):
+        zenith_rad = np.radians(90.0 - solar_elevation_deg[sun_up])
+        cos_zenith = np.cos(zenith_rad)
+        e_0 = 1367.0 * (1.0 + 0.033 * np.cos(np.radians(360.0 * day_of_year[sun_up] / 365.0)))
+        ghi = np.maximum(0.0, 1098.0 * cos_zenith * np.exp(-0.057 / np.maximum(0.05, cos_zenith)))
+        ghi = np.minimum(ghi, e_0 * cos_zenith)
+        dhi = ghi * (0.15 + 0.10 * (1.0 - cos_zenith))
+        dni = (ghi - dhi) / np.maximum(0.05, cos_zenith)
+        ghi_arr[sun_up] = np.round(ghi, 2)
+        dni_arr[sun_up] = np.round(dni, 2)
+        dhi_arr[sun_up] = np.round(dhi, 2)
 
-            dhi = ghi * (0.15 + 0.10 * (1.0 - cos_zenith))
-            dni = (ghi - dhi) / max(0.05, cos_zenith)
-
-            ghi_arr[i] = round(ghi, 2)
-            dni_arr[i] = round(dni, 2)
-            dhi_arr[i] = round(dhi, 2)
-
-        # Ambient temperature model (seasonal + daily sine wave)
-        seasonal_phase = (day_of_year - 20) / 365.0 * 2.0 * math.pi
-        seasonal_temp = -10.0 * math.cos(seasonal_phase) if is_south else 10.0 * math.cos(seasonal_phase - math.pi)
-        daily_temp = 5.5 * math.sin(math.radians((hour_fraction - 9.0) / 24.0 * 360.0))
-        temp_arr[i] = round(base_temp + seasonal_temp + daily_temp, 1)
+    seasonal_phase = (day_of_year - 20.0) / 365.0 * 2.0 * math.pi
+    seasonal_temp = -10.0 * np.cos(seasonal_phase) if is_south else 10.0 * np.cos(seasonal_phase - math.pi)
+    daily_temp = 5.5 * np.sin(np.radians((hour_fraction - 9.0) / 24.0 * 360.0))
+    temp_arr = np.round(base_temp + seasonal_temp + daily_temp, 1)
 
     # Transpose to Plane of Array
     poa_arr, _ = calculate_solar_position_and_poa(

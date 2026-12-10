@@ -161,7 +161,8 @@ def render_subtab4_generator(load_series: LoadSeries2025) -> None:
             g_col1, g_col2 = st.columns([2.5, 1.2])
             with g_col1:
                 st.markdown(
-                    "**Generator is currently inactive.** Click **Activate Generator** to include a backup generator in your system."
+                    "**Generator is currently paused for maximum simulation speed.** Click **Activate Generator** "
+                    "to compute minimum backup sizing, fuel curves, and coupled dispatch."
                 )
             with g_col2:
                 st.button(
@@ -173,6 +174,7 @@ def render_subtab4_generator(load_series: LoadSeries2025) -> None:
                     on_click=_activate_module_callback,
                     args=("comb_enable_generator_toggle",),
                 )
+        return
 
     # Fingerprint-cached Dual Generator Sizing (runs only when upstream Solar/Battery/Grid/Rules change)
     gen_sizing_fp = (
