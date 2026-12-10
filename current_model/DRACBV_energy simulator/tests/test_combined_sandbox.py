@@ -961,7 +961,7 @@ class TestCombinedSandbox(unittest.TestCase):
         fig = create_combined_dispatch_soc_figure(sim_res=sim_res, timeframe="7D")
         trace_names = [t.name for t in fig.data]
 
-        self.assertIn("Facility Load (kW)", trace_names)
+        self.assertIn("Consumption (kW)", trace_names)
         self.assertIn("Grid Import (kW)", trace_names)
         self.assertIn("BESS Discharge (kW)", trace_names)
         self.assertIn("BESS Charge (kW, shown negative)", trace_names)
@@ -2063,7 +2063,7 @@ class TestCombinedSandbox(unittest.TestCase):
         }
         fig_m = create_combined_dispatch_soc_figure(sim_no_inv, timeframe="7D", color_overrides=custom_colors)
         m_traces = {t.name: t for t in fig_m.data}
-        self.assertEqual(m_traces["Facility Load (kW)"].line.color, "#112233")
+        self.assertEqual(m_traces["Consumption (kW)"].line.color, "#112233")
         self.assertEqual(m_traces["Grid Import (kW)"].line.color, "#223344")
         self.assertEqual(m_traces["Solar Direct (kW)"].line.color, "#334455")
         self.assertEqual(m_traces["Solar Production (kW)"].line.color, "#445566")

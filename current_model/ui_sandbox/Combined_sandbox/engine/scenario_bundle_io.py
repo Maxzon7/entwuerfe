@@ -510,6 +510,8 @@ def build_scenario_bundle_bytes(
 
     if load_series.tou_window_codes is not None:
         npz_arrays["load_tou_window_codes"] = np.asarray(load_series.tou_window_codes, dtype=np.int8)
+    if (raw_prov := getattr(load_series, "provenance_mask", None)) is not None:
+        npz_arrays["load_provenance_mask"] = np.asarray(raw_prov, dtype=np.uint8)
 
     zero_sim_arrays: List[str] = []
     for arr_name in _SIM_F32_ARRAYS:
@@ -588,6 +590,7 @@ def build_scenario_bundle_bytes(
             "active_months": [int(m) for m in (getattr(load_series, "active_months", None) or range(1, 13))],
             "is_full_year": bool(getattr(load_series, "is_full_year", True)),
             "source_duration_days": float(getattr(load_series, "source_duration_days", 365.0) or 365.0),
+            "load_repair_metadata": getattr(load_series, "repair_metadata", None),
         },
         "unit_solar_meta": {
             "spec_yield": float(unit_spec_yield),
@@ -695,6 +698,8 @@ def load_scenario_bundle_bytes(raw_bytes: bytes) -> Dict[str, Any]:
         ls_meta = manifest.get("load_series_meta") or {}
         act_s_raw = ls_meta.get("active_start_ts")
         act_e_raw = ls_meta.get("active_end_ts")
+        load_provenance = np.asarray(npz["load_provenance_mask"], dtype=np.uint8).copy() if "load_provenance_mask" in npz_files else None
+        load_repair_meta = ls_meta.get("load_repair_metadata")
         load_series = LoadSeries2025(
             timestamps=ts_idx,
             power_kw=load_power_kw,
@@ -713,6 +718,8 @@ def load_scenario_bundle_bytes(raw_bytes: bytes) -> Dict[str, Any]:
             active_months=[int(m) for m in ls_meta.get("active_months", list(range(1, 13)))],
             is_full_year=bool(ls_meta.get("is_full_year", True)),
             source_duration_days=float(ls_meta.get("source_duration_days", 365.0) or 365.0),
+            provenance_mask=load_provenance,
+            repair_metadata=load_repair_meta if isinstance(load_repair_meta, dict) else None,
         )
         b_s, b_e = load_series.active_slice_bounds
         sim_ts_idx = ts_idx[b_s:b_e]
@@ -795,6 +802,8 @@ def load_scenario_bundle_bytes(raw_bytes: bytes) -> Dict[str, Any]:
             recorded_days=float(load_series.recorded_days),
             is_full_year=bool(load_series.is_full_year),
             active_months=list(load_series.active_months or range(1, 13)),
+            provenance_mask=(load_provenance[b_s:b_e].copy() if load_provenance is not None and len(load_provenance) == len(load_power_kw) else None),
+            load_quality_summary=load_repair_meta if isinstance(load_repair_meta, dict) else None,
             summary_table_df=dfs["summary_table_df"],
             monthly_balance_df=dfs["monthly_balance_df"],
             bess_bottleneck_df=dfs["bess_bottleneck_df"],

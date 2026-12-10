@@ -166,3 +166,21 @@ from .scenario_bundle_io import (
     load_bundle_from_library,
     delete_bundle_from_library,
 )
+from .load_repair_and_extension import (
+    PROV_MEASURED,
+    PROV_GAP_UNFILLED,
+    PROV_LINEAR_IMPUTED,
+    PROV_STITCHED,
+    PROV_EXTRAPOLATED_TILED,
+    PROV_EXTRAPOLATED_BILL_CALIBRATED,
+    GAP_METHOD_OPTIONS,
+    EXTENSION_METHOD_OPTIONS,
+    GapInterval,
+    LoadQualityDiagnosis,
+    LoadRepairConfig,
+    LoadRepairResult,
+    diagnose_load_profile,
+    apply_load_repair_and_extension,
+    compute_tiled_monthly_kwh_defaults,
+    format_load_quality_summary_text,
+)

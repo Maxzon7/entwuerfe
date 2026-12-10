@@ -296,7 +296,7 @@ def create_combined_dispatch_soc_figure(
             x=ts,
             y=p_load,
             mode="lines",
-            name="Facility Load (kW)",
+            name="Consumption (kW)",
             connectgaps=False,
             line=dict(color=c["facility_load"], width=1.0),
             hovertemplate="Load: <b>%{y:,.1f} kW</b><extra></extra>",

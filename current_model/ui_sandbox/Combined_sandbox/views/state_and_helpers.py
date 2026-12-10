@@ -8,6 +8,7 @@ import importlib
 import math
 import os
 import sys
+import zlib
 from typing import Tuple, List, Optional
 import numpy as np
 import pandas as pd
@@ -158,6 +159,22 @@ from ..combined_sandbox_engine import (
     get_battery_technology_spec,
     build_solar_technology_comparison_df,
     build_battery_technology_comparison_df,
+    PROV_MEASURED,
+    PROV_GAP_UNFILLED,
+    PROV_LINEAR_IMPUTED,
+    PROV_STITCHED,
+    PROV_EXTRAPOLATED_TILED,
+    PROV_EXTRAPOLATED_BILL_CALIBRATED,
+    GAP_METHOD_OPTIONS,
+    EXTENSION_METHOD_OPTIONS,
+    GapInterval,
+    LoadQualityDiagnosis,
+    LoadRepairConfig,
+    LoadRepairResult,
+    diagnose_load_profile,
+    apply_load_repair_and_extension,
+    compute_tiled_monthly_kwh_defaults,
+    format_load_quality_summary_text,
 )
 from ..combined_charts import (
     DEFAULT_POWERFLOW_COLORS,
@@ -166,6 +183,7 @@ from ..combined_charts import (
     build_financial_chart_fp,
     build_snapshot_chart_sig,
     create_consumption_baseline_figure,
+    create_load_repair_preview_figure,
     create_combined_dispatch_soc_figure,
     create_phase_focus_preview_figure,
     create_battery_coverage_figure,
@@ -273,16 +291,14 @@ def _create_empty_load_series_2025() -> LoadSeries2025:
     )
 
 
-def _get_active_load_series() -> Tuple[LoadSeries2025, str]:
-    """Retrieves or normalizes the active 35,040-step load profile for 2025 from session state."""
+def _get_raw_load_series() -> Tuple[LoadSeries2025, str]:
+    """Retrieves or normalizes the raw unmodified 35,040-step load profile for 2025 from session state."""
     if (
         "active_load_series_2025" in st.session_state
         and isinstance(st.session_state["active_load_series_2025"], LoadSeries2025)
     ):
         fname = st.session_state.get("active_csv_filename", "Active Baseline Profile")
         label = f"CSV: {fname}" if st.session_state.get("tab1_active_source") == "csv" else "Synthetic Load Profile"
-        st.session_state["comb_active_load_series"] = st.session_state["active_load_series_2025"]
-        st.session_state["comb_active_load_label"] = label
         return st.session_state["active_load_series_2025"], label
 
     if "active_csv_df" in st.session_state and isinstance(st.session_state["active_csv_df"], pd.DataFrame):
@@ -294,8 +310,6 @@ def _get_active_load_series() -> Tuple[LoadSeries2025, str]:
             try:
                 load_norm, _ = normalize_load_profile_2025(raw_df=df_csv, power_col=p_col, time_col=t_col)
                 st.session_state["active_load_series_2025"] = load_norm
-                st.session_state["comb_active_load_series"] = load_norm
-                st.session_state["comb_active_load_label"] = f"CSV: {fname}"
                 return load_norm, f"CSV: {fname}"
             except Exception:
                 pass
@@ -310,9 +324,34 @@ def _get_active_load_series() -> Tuple[LoadSeries2025, str]:
         )
 
     empty_series = _create_empty_load_series_2025()
-    st.session_state["comb_active_load_series"] = empty_series
-    st.session_state["comb_active_load_label"] = "No Profile Loaded (0 kWh)"
     return empty_series, "No Profile Loaded (0 kWh)"
+
+
+def _get_active_load_series() -> Tuple[LoadSeries2025, str]:
+    """
+    Retrieves the active 35,040-step load profile for 2025.
+    If an isolated `comb_repaired_load_series` overlay matches the current raw profile's
+    fingerprint, it is returned without overwriting `active_load_series_2025`.
+    """
+    raw_series, raw_label = _get_raw_load_series()
+    raw_fp = _load_fingerprint(raw_series)
+    repaired = st.session_state.get("comb_repaired_load_series")
+    if isinstance(repaired, LoadSeries2025):
+        if st.session_state.get("comb_repaired_raw_fp") == raw_fp:
+            meta = getattr(repaired, "repair_metadata", None) or {}
+            tag = str(meta.get("short_tag") or "Repaired")
+            eff_label = f"{raw_label} [{tag}]"
+            st.session_state["comb_active_load_series"] = repaired
+            st.session_state["comb_active_load_label"] = eff_label
+            return repaired, eff_label
+        # Underlying raw profile changed: discard stale repaired overlay
+        st.session_state.pop("comb_repaired_load_series", None)
+        st.session_state.pop("comb_repaired_raw_fp", None)
+        st.session_state.pop("comb_last_repair_cfg", None)
+
+    st.session_state["comb_active_load_series"] = raw_series
+    st.session_state["comb_active_load_label"] = raw_label
+    return raw_series, raw_label
 
 
 def _extract_active_simulation_arrays(
@@ -338,15 +377,25 @@ def _extract_active_simulation_arrays(
     )
 
 
-def _load_fingerprint(load_series: LoadSeries2025) -> Tuple[int, float, float, float, int]:
-    """Returns a fast O(1) tuple fingerprint of the active load profile & recorded period."""
+def _load_fingerprint(load_series: LoadSeries2025) -> Tuple[int, float, float, float, int, int, int, bool]:
+    """Returns a fast O(1) collision-resistant tuple fingerprint of the active load profile."""
     bounds = getattr(load_series, "active_slice_bounds", (0, len(load_series.power_kw)))
+    p_arr = np.ascontiguousarray(load_series.power_kw, dtype=np.float64)
+    g_raw = getattr(load_series, "is_gap", None)
+    g_arr = (
+        np.ascontiguousarray(g_raw, dtype=np.uint8)
+        if g_raw is not None and len(g_raw) == len(p_arr)
+        else np.zeros(len(p_arr), dtype=np.uint8)
+    )
     return (
         len(load_series.power_kw),
         round(float(load_series.total_energy_kwh), 2),
         round(float(load_series.peak_demand_kw), 2),
         round(float(getattr(load_series, "recorded_days", 365.0) or 365.0), 2),
         int(bounds[0]),
+        int(zlib.crc32(p_arr.tobytes())),
+        int(zlib.crc32(g_arr.tobytes())),
+        bool(getattr(load_series, "is_full_year", True)),
     )
 
 

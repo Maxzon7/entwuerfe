@@ -30,6 +30,7 @@ from .combined_sandbox_engine import (
     CombinedScenarioSnapshot,
     evaluate_combined_financials,
     build_ab_comparison_matrix_df,
+    format_load_quality_summary_text,
 )
 
 
@@ -76,6 +77,7 @@ def build_combined_verification_excel_bytes(
         {"Category": "Baseline (Current situation)", "Parameter / Metric": "Average Load (kW)", "Value": kpis.average_load_kw},
         {"Category": "Baseline (Current situation)", "Parameter / Metric": "Baseline Overload Hours (hrs)", "Value": kpis.baseline_overload_hours},
         {"Category": "Baseline (Current situation)", "Parameter / Metric": "Baseline Overload Energy (kWh)", "Value": kpis.baseline_overload_kwh},
+        {"Category": "Baseline (Current situation)", "Parameter / Metric": "Load Data Quality & Provenance", "Value": format_load_quality_summary_text(getattr(sim_res, "load_quality_summary", None))},
         {"Category": "Grid Input", "Parameter / Metric": "Contracted Grid Limit (kW)", "Value": cfg.grid_limit_kw},
         {"Category": "Solar Input", "Parameter / Metric": "Enable Solar", "Value": str(cfg.enable_solar)},
         {"Category": "Solar Input", "Parameter / Metric": "Panel Type & Temp. Coeff", "Value": f"{getattr(cfg, 'solar_technology', 'TOPCon')} ({float(getattr(cfg, 'solar_temp_coeff_pct_c', -0.29)):+.2f}%/°C)"},

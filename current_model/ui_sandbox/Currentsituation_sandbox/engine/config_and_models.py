@@ -56,6 +56,8 @@ class LoadSeries2025:
     active_months: Optional[List[int]] = None
     is_full_year: bool = True
     source_duration_days: float = 365.0
+    provenance_mask: Optional[np.ndarray] = None   # Optional uint8 array (0=measured, 1=gap, 2..5=repaired/extended)
+    repair_metadata: Optional[Dict[str, Any]] = None
 
     def __post_init__(self):
         if len(self.power_kw) != self.total_steps:
@@ -73,6 +75,8 @@ class LoadSeries2025:
             self.is_gap = np.zeros(self.total_steps, dtype=bool)
         elif len(self.is_gap) != self.total_steps:
             raise ValueError("is_gap boolean array count mismatch.")
+        if self.provenance_mask is not None and len(self.provenance_mask) != self.total_steps:
+            raise ValueError("provenance_mask array count mismatch.")
         if self.active_months is None:
             self.active_months = list(range(1, 13))
 

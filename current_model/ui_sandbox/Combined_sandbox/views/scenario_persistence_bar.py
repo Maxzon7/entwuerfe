@@ -62,6 +62,9 @@ def apply_restored_scenario_bundle_to_session(bundle: Dict[str, Any]) -> None:
     st.session_state["comb_load_fingerprint"] = fps.get("load_fp") or _load_fingerprint(load_series)
 
     # Load baseline restoration
+    st.session_state.pop("comb_repaired_load_series", None)
+    st.session_state.pop("comb_repaired_raw_fp", None)
+    st.session_state.pop("comb_last_repair_cfg", None)
     st.session_state["active_load_series_2025"] = load_series
     st.session_state["comb_active_load_series"] = load_series
     st.session_state["comb_active_load_label"] = bundle.get("load_label", "Restored Load Profile")

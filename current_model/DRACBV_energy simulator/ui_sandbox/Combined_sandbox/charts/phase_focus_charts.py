@@ -174,7 +174,7 @@ def create_phase_focus_preview_figure(
 
     fig.add_trace(
         go.Scatter(
-            x=ts_sl, y=p_load, mode="lines", name="Facility Load (kW)",
+            x=ts_sl, y=p_load, mode="lines", name="Consumption (kW)",
             line=dict(color=c["facility_load"], width=1.2),
             hovertemplate="Load: <b>%{y:,.1f} kW</b><extra></extra>",
         ),

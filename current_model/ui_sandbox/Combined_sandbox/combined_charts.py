@@ -12,6 +12,7 @@ from .charts import (
     DEFAULT_POWERFLOW_COLORS,
     _resolve_window_slice,
     create_consumption_baseline_figure,
+    create_load_repair_preview_figure,
     compute_focus_range_for_timestamps,
     _mask_gap_for_webgl_fill,
     create_combined_dispatch_soc_figure,

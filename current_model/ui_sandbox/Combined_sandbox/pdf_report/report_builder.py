@@ -22,6 +22,7 @@ from ..combined_sandbox_engine import (
     evaluate_combined_financials,
     fmt_num,
     format_currency_value,
+    format_load_quality_summary_text,
 )
 from .chart_snapshots import collect_report_chart_data_uris
 from .templates_and_css import (
@@ -89,6 +90,7 @@ def _build_cover_and_config_section(
 
     spec_rows: List[List[object]] = [
         ["Baseline Facility Load (Current Situation)", f"{fmt_num(kpis.annual_consumption_kwh, 0)} kWh/yr | Peak: {fmt_num(kpis.original_peak_kw, 1)} kW | Avg: {fmt_num(kpis.average_load_kw, 1)} kW"],
+        ["Load Data Quality & Provenance", format_load_quality_summary_text(getattr(sim_res, "load_quality_summary", None))],
         ["Contracted Grid Limit", f"{fmt_num(cfg.grid_limit_kw, 1)} kW (Current Overload: {fmt_num(kpis.baseline_overload_hours, 1)} hrs / {fmt_num(kpis.baseline_overload_kwh, 0)} kWh)"],
         [
             "Solar PV System",

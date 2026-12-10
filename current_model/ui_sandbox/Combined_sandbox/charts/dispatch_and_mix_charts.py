@@ -35,126 +35,11 @@ from .phase_overlay_helpers import (
     slice_hover_text,
 )
 from .phase_focus_charts import apply_phase_focus_highlight
-
-def _resolve_window_slice(
-    timestamps: pd.DatetimeIndex,
-    load_kw: np.ndarray,
-    timeframe: str = "7D",
-) -> Tuple[int, int]:
-    """
-    Determines the start and end index for a selected timeframe window:
-      - "7D" or "Peak Week": 7-day window centered around the annual maximum peak demand
-      - "1M": 30-day window centered around the annual maximum peak demand
-      - "3M": 90-day window centered around the annual maximum peak demand
-      - "All" or "Full Year": Full 35,040 steps
-    """
-    n = len(load_kw)
-    if n == 0 or timeframe in ("All", "Full Year"):
-        return 0, n
-
-    peak_idx = int(np.argmax(load_kw))
-    steps_per_day = 96
-
-    if timeframe in ("7D", "Peak Week"):
-        span = 7 * steps_per_day
-    elif timeframe == "1M":
-        span = 30 * steps_per_day
-    elif timeframe == "3M":
-        span = 90 * steps_per_day
-    else:
-        return 0, n
-
-    half_w = span // 2
-    start_i = max(0, peak_idx - half_w)
-    end_i = min(n, start_i + span)
-    start_i = max(0, end_i - span)
-    return start_i, end_i
-
-
-def create_consumption_baseline_figure(
-    timestamps: pd.DatetimeIndex,
-    load_kw: np.ndarray,
-    timeframe: str = "All",
-) -> go.Figure:
-    """
-    Creates the clean 15-minute Consumption Baseline chart with Range-Slider.
-    """
-    s_idx, e_idx = _resolve_window_slice(timestamps, load_kw, timeframe=timeframe)
-    ts_slice = timestamps[s_idx:e_idx]
-    load_slice = np.asarray(load_kw[s_idx:e_idx], dtype=np.float32)
-
-    peak_kw = float(np.max(load_kw)) if len(load_kw) > 0 else 0.0
-    avg_kw = float(np.mean(load_kw)) if len(load_kw) > 0 else 0.0
-
-    fig = go.Figure()
-
-    fig.add_trace(
-        go.Scattergl(
-            x=ts_slice,
-            y=load_slice,
-            mode="lines",
-            name="Consumption (kW)",
-            line=dict(color="#38BDF8", width=1.4),
-            fill="tozeroy",
-            fillcolor="rgba(56, 189, 248, 0.14)",
-            hovertemplate="<b>%{x|%Y-%m-%d %H:%M}</b><br>Consumption: %{y:,.1f} kW<extra></extra>",
-        )
-    )
-
-    fig.add_hline(
-        y=peak_kw,
-        line_dash="dot",
-        line_color="#F87171",
-        line_width=1.3,
-        annotation_text=f"Peak Demand: {peak_kw:,.1f} kW",
-        annotation_position="top right",
-        annotation_font=dict(color="#F87171", size=11),
-    )
-
-    fig.add_hline(
-        y=avg_kw,
-        line_dash="dash",
-        line_color="#94A3B8",
-        line_width=1.1,
-        annotation_text=f"Average Load: {fmt_num(avg_kw, 1)} kW",
-        annotation_position="bottom right",
-        annotation_font=dict(color="#94A3B8", size=11),
-    )
-
-    fig.update_layout(
-        template="plotly_dark", separators=get_plotly_separators(),
-        height=440,
-        margin=dict(l=55, r=25, t=45, b=45),
-        paper_bgcolor="rgba(15, 23, 42, 0.0)",
-        plot_bgcolor="rgba(15, 23, 42, 0.45)",
-        title=dict(
-            text=f"Consumption Profile ({timeframe})",
-            font=dict(size=15, color="#F8FAFC"),
-            x=0.0,
-        ),
-        xaxis=dict(
-            title="Time",
-            gridcolor="rgba(148, 163, 184, 0.12)",
-            showspikes=True,
-            rangeslider=dict(visible=False),
-        ),
-        yaxis=dict(
-            title="Power (kW)",
-            gridcolor="rgba(148, 163, 184, 0.12)",
-            rangemode="tozero",
-        ),
-        legend=dict(
-            orientation="h",
-            yanchor="bottom",
-            y=1.02,
-            xanchor="right",
-            x=1.0,
-            bgcolor="rgba(0,0,0,0)",
-        ),
-        hovermode="x unified",
-    )
-
-    return fig
+from .load_repair_charts import (
+    _resolve_window_slice,
+    create_consumption_baseline_figure,
+    create_load_repair_preview_figure,
+)
 
 
 def compute_focus_range_for_timestamps(
@@ -296,7 +181,7 @@ def create_combined_dispatch_soc_figure(
             x=ts,
             y=p_load,
             mode="lines",
-            name="Facility Load (kW)",
+            name="Consumption (kW)",
             connectgaps=False,
             line=dict(color=c["facility_load"], width=1.0),
             hovertemplate="Load: <b>%{y:,.1f} kW</b><extra></extra>",

@@ -142,12 +142,20 @@ def main() -> None:
         or "comb_sandbox_result" not in st.session_state
     ):
         sim_ts, sim_load, sim_gap, _, _ = _extract_active_simulation_arrays(load_series)
+        raw_prov = getattr(load_series, "provenance_mask", None)
+        if raw_prov is not None and len(raw_prov) == len(load_series.power_kw):
+            b_s, b_e = getattr(load_series, "active_slice_bounds", (0, len(load_series.power_kw)))
+            sim_prov = raw_prov[b_s:b_e]
+        else:
+            sim_prov = None
         sim_res = simulate_combined_system_dispatch(
             load_kw=sim_load,
             timestamps=sim_ts,
             system_cfg=cur_sys,
             rules_cfg=cur_rules,
             is_gap=sim_gap,
+            provenance_mask=sim_prov,
+            load_quality_summary=getattr(load_series, "repair_metadata", None),
         )
         if "comb_latest_bottleneck_df" in st.session_state:
             sim_res.bess_bottleneck_df = st.session_state["comb_latest_bottleneck_df"]

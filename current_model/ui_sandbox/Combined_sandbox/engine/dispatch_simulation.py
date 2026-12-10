@@ -605,6 +605,8 @@ def simulate_combined_system_dispatch(
     rules_cfg: InteractionRulesConfig,
     step_hours: float = 0.25,
     is_gap: Optional[np.ndarray] = None,
+    provenance_mask: Optional[np.ndarray] = None,
+    load_quality_summary: Optional[Dict[str, Any]] = None,
 ) -> CombinedSimulationResult:
     """
     Executes the 35,040-step (15-minute) physical interaction between Grid, Solar, Battery,
@@ -912,6 +914,8 @@ def simulate_combined_system_dispatch(
         recorded_days=recorded_days,
         is_full_year=is_full_year,
         active_months=active_months,
+        provenance_mask=provenance_mask,
+        load_quality_summary=load_quality_summary,
         summary_table_df=summary_df,
         monthly_balance_df=monthly_df,
     )

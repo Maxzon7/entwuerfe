@@ -181,7 +181,7 @@ def create_peak_week_dispatch_print_figure(sim_res: CombinedSimulationResult) ->
         go.Scatter(
             x=ts_w,
             y=_clean(sim_res.load_kw),
-            name="Facility Load (kW)",
+            name="Consumption (kW)",
             line=dict(color="#475569", width=1.6),
             connectgaps=False,
         ),

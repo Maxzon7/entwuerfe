@@ -605,6 +605,8 @@ class CombinedSimulationResult:
     recorded_days: float = 365.0
     is_full_year: bool = True
     active_months: List[int] = field(default_factory=lambda: list(range(1, 13)))
+    provenance_mask: Optional[np.ndarray] = None
+    load_quality_summary: Optional[Dict[str, Any]] = None
 
     # Tables
     summary_table_df: pd.DataFrame = field(default_factory=pd.DataFrame)

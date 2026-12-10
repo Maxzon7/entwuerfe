@@ -236,7 +236,7 @@ def _render_master_dispatch_chart_fragment(sim_res) -> None:
             updated_colors = dict(color_overrides)
             with cc1:
                 st.markdown("**Load & Grid**")
-                updated_colors["facility_load"] = st.color_picker("Facility Load", color_overrides["facility_load"], key="comb_clr_facility_load")
+                updated_colors["facility_load"] = st.color_picker("Consumption", color_overrides["facility_load"], key="comb_clr_facility_load")
                 updated_colors["grid_import"] = st.color_picker("Grid Import", color_overrides["grid_import"], key="comb_clr_grid_import")
                 updated_colors["grid_limit"] = st.color_picker("Grid Limit", color_overrides["grid_limit"], key="comb_clr_grid_limit")
                 updated_colors["grid_excess"] = st.color_picker("Grid Excess", color_overrides["grid_excess"], key="comb_clr_grid_excess")

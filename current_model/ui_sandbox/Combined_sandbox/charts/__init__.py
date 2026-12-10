@@ -2,10 +2,13 @@
 Modular Charts Subpackage for Combined System Sandbox (`ui_sandbox/Combined_sandbox/charts/`).
 """
 
-from .dispatch_and_mix_charts import (
-    DEFAULT_POWERFLOW_COLORS,
+from .load_repair_charts import (
     _resolve_window_slice,
     create_consumption_baseline_figure,
+    create_load_repair_preview_figure,
+)
+from .dispatch_and_mix_charts import (
+    DEFAULT_POWERFLOW_COLORS,
     compute_focus_range_for_timestamps,
     _mask_gap_for_webgl_fill,
     create_combined_dispatch_soc_figure,
