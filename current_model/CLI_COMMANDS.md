@@ -69,14 +69,34 @@ Coupled PV generation and battery storage dispatch:
 python -m streamlit run ui_sandbox/SolarBESS_sandbox/app.py
 ```
 
-### G. Combined System Sandbox (`Grid + Solar + Battery + Generator`)
+### G. Combined System Sandbox — Development (`Grid + Solar + Battery + Generator`, Port `8502`)
 Clean Screen Policy 2-Tab workbench uniting Grid, Solar, Battery, and Generator via Operating Rules 1–3:
 ```bash
-python -m streamlit run ui_sandbox/Combined_sandbox/app.py
+python -m streamlit run ui_sandbox/Combined_sandbox/app.py --server.port 8502
 ```
-*(1-Click Windows Launch: double-click [`Start_Combined_System.bat`](Start_Combined_System.bat) or the `Start Combined System.lnk` / Desktop `Combined System` icon shortcut.)*
+*(1-Click Windows Launch: double-click [`Start_Combined_System.bat`](Start_Combined_System.bat) or `Start Combined System.lnk` to start the Development instance on port `8502`.)*
 
-### H. DRAC Design System Blueprint Sandbox
+### H. Isolated Stable Work App (`../DRACBV_Energy_Simulator_Stable/`, Port `8501`)
+Self-contained, repository-ready 1:1 Stable copy of `Combined_sandbox` completely isolated from Development edits:
+```bash
+# 1. Build or promote latest verified Development -> Stable (preserves .git/, .venv/, saved_scenarios/)
+python scripts/build_combined_standalone_export.py
+
+# 2. Verify strict import isolation & tests inside Stable
+cd ../DRACBV_Energy_Simulator_Stable
+python run_tests.py
+
+# 3. Launch Stable Work App (Port 8501 — runs alongside Dev on 8502)
+python -m streamlit run app.py --server.port 8501
+
+# 4. Optional: Initialize Stable folder as its own standalone Git repository
+git init
+git add .
+git commit -m "Initial stable release"
+```
+*(1-Click Windows Launch: double-click Desktop shortcut `DRACBV Energy Simulator (Stable).lnk` or `../DRACBV_Energy_Simulator_Stable/Start_DRACBV_Energy_Simulator.bat`.)*
+
+### I. DRAC Design System Blueprint Sandbox
 White & DRAC Green (`#7a9f48`) UI design blueprint reusing live `Combined_sandbox` simulations and light-mode Plotly charts:
 ```bash
 python -m streamlit run ui_sandbox/Design_sandbox/app.py --theme.base light --theme.primaryColor "#7a9f48"

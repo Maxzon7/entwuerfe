@@ -1,7 +1,7 @@
 @echo off
 setlocal
 chcp 65001 >nul
-title Combined System Workbench - Streamlit Launcher
+title Combined System Workbench (Dev - Port 8502)
 
 cd /d "%~dp0"
 
@@ -44,9 +44,9 @@ if not defined PY_EXE (
     exit /b 1
 )
 
-echo Starting Combined System Workbench...
+echo Starting Combined System Workbench (Development - Port 8502)...
 echo The browser will open automatically. Close this window to stop the server.
-"%PY_EXE%" %PY_ARGS% -m streamlit run "ui_sandbox\Combined_sandbox\app.py" --server.headless false
+"%PY_EXE%" %PY_ARGS% -m streamlit run "ui_sandbox\Combined_sandbox\app.py" --server.port 8502 --server.headless false
 
 if errorlevel 1 (
     echo.

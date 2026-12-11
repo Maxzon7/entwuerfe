@@ -29,7 +29,7 @@ The application follows a strictly modular architecture where every UI tab, core
 | Layer / Component | Description & Responsibility | File Path |
 | :--- | :--- | :--- |
 | **CLI Run Commands** | Quick terminal cheat sheet for launching app & sandboxes | [`CLI_COMMANDS.md`](file:///c:/Users/mwien/Documents/One%20drive2/OneDrive/Desktop/Arbeit%20prog/Web%20Development/entwuerfe/current_model/CLI_COMMANDS.md) |
-| **1-Click Windows Launcher** | Batch launcher (`Start_Combined_System.bat`), clickable shortcuts (`Start Combined System.lnk` & Desktop), and bundled icon (`assets/combined_system.ico`) for Combined System Workbench | [`Start_Combined_System.bat`](file:///c:/Users/mwien/Documents/One%20drive2/OneDrive/Desktop/Arbeit%20prog/Web%20Development/entwuerfe/current_model/Start_Combined_System.bat) |
+| **1-Click Windows Launcher (Dev & Stable)** | Dev batch launcher (`Start_Combined_System.bat`, Port `8502`), clickable shortcuts (`Start Combined System.lnk`), bundled icon (`assets/combined_system.ico`), and isolated Stable Work App export builder (`scripts/build_combined_standalone_export.py` -> `../DRACBV_Energy_Simulator_Stable/`, Port `8501`) | [`Start_Combined_System.bat`](file:///c:/Users/mwien/Documents/One%20drive2/OneDrive/Desktop/Arbeit%20prog/Web%20Development/entwuerfe/current_model/Start_Combined_System.bat) |
 | **Main Application Entry** | Dynamic top-level orchestrator & scenario tab builder | [`app.py`](file:///c:/Users/mwien/Documents/One%20drive2/OneDrive/Desktop/Arbeit%20prog/Web%20Development/entwuerfe/current_model/app.py) |
 | **Sidebar Scenario Controller** | Multi-scenario tree manager, branch switcher & `.dracproj` project I/O | [`ui/common/sidebar_scenario_view.py`](file:///c:/Users/mwien/Documents/One%20drive2/OneDrive/Desktop/Arbeit%20prog/Web%20Development/entwuerfe/current_model/ui/common/sidebar_scenario_view.py) |
 | **Global Theme & Styles** | Dark mode CSS design tokens, card classes, and icon CDNs | [`ui/common/styles.py`](file:///c:/Users/mwien/Documents/One%20drive2/OneDrive/Desktop/Arbeit%20prog/Web%20Development/entwuerfe/current_model/ui/common/styles.py) |
@@ -572,12 +572,18 @@ Run the full sandbox suite to switch between all laboratory modules:
 python -m streamlit run current_model/ui_sandbox/sandbox_app.py
 ```
 
-### Rebuilding & Launching the Standalone Export (`DRACBV_energy simulator/`):
-To refresh the standalone export copy from the current `Combined_sandbox` sources without touching the active workspace:
+### Building, Promoting & Launching the Isolated Stable Work App (`../DRACBV_Energy_Simulator_Stable/`):
+The Combined System Sandbox (`ENGINE_VERSION = 13.9`) is mirrored 1:1 into a completely isolated, repository-ready Stable folder outside `current_model/` (`../DRACBV_Energy_Simulator_Stable/`), allowing **Stable (Port `8501`)** and **Development (Port `8502`)** to run side by side without interference. Re-running the builder preserves `.git/`, `.venv/`, and user `.dracscen` files inside `ui_sandbox/Combined_sandbox/saved_scenarios/`:
 
 ```bash
+# Promote verified Development changes -> Stable Work App
 python scripts/build_combined_standalone_export.py
-cd "DRACBV_energy simulator"
+
+# Verify strict path isolation and unit tests inside Stable
+cd ../DRACBV_Energy_Simulator_Stable
 python run_tests.py
-python -m streamlit run app.py
+
+# Launch Stable Work App (Port 8501) and Dev Workbench (Port 8502) side by side
+python -m streamlit run app.py --server.port 8501
 ```
+*(1-Click Windows Launch: use the Desktop shortcut `DRACBV Energy Simulator (Stable).lnk` or `../DRACBV_Energy_Simulator_Stable/Start_DRACBV_Energy_Simulator.bat` for Stable on `8501`, and `Start_Combined_System.bat` for Development on `8502`. The Stable folder also includes `.gitignore`, `.streamlit/config.toml`, and `RELEASE_INFO.json` so it can be initialized directly as its own Git repository via `git init`.)*
