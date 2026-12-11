@@ -59,9 +59,8 @@ GAP_METHOD_OPTIONS: Dict[str, str] = {
 }
 
 EXTENSION_METHOD_OPTIONS: Dict[str, str] = {
-    "none": "Keep Partial Period",
-    "weekly_tiling": "E1: Calendar-Sync Weekly Tiling (365 d)",
-    "monthly_bill_energy": "E3: Monthly-Bill Energy Calibration (365 d)",
+    "none": "Keep Measured Period Only (No Extension)",
+    "weekly_tiling": "Extend to Full Year (Repeat Typical Week)",
 }
 
 

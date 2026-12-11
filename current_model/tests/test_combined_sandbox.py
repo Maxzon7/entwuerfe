@@ -2999,7 +2999,7 @@ class TestCombinedSandbox(unittest.TestCase):
 
         # 6. UI integration source checks
         code = self._read_combined_ui_source()
-        self.assertIn("Phase Overview & Event Explorer", code)
+        self.assertIn("Event Overview & Explorer", code)
         self.assertIn("Daily Solar Production Log (Energy per Day)", code)
 
     def test_eu_number_formatting_rollback_switch_and_capex_opex_terminology(self):
@@ -3239,7 +3239,7 @@ class TestCombinedSandbox(unittest.TestCase):
         # 5. UI source verification for Level 3 fragment, CSV inspector cleanup, and Solar wording clarification
         ui_src = self._read_combined_ui_source()
         self.assertIn("@st.fragment\ndef render_unified_phase_overview_fragment", ui_src)
-        self.assertIn("Phase Overview & Explorer", ui_src)
+        self.assertIn("Event Overview & Explorer", ui_src)
         self.assertIn("Annual Production vs. Demand", ui_src)
         self.assertNotIn("Covers of Your Consumption", ui_src)
         self.assertNotIn("Covers of Demand", ui_src)

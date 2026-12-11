@@ -349,61 +349,23 @@ def _render_load_quality_and_repair_fragment() -> None:
 
             with c_ext:
                 if not diag.is_full_year:
-                    ext_keys = list(EXTENSION_METHOD_OPTIONS.keys())
+                    ext_keys = ["none", "weekly_tiling"]
                     default_ext_key = last_cfg.extension_method if last_cfg is not None else "none"
+                    if default_ext_key == "monthly_bill_energy":
+                        default_ext_key = "weekly_tiling"
                     ext_idx = ext_keys.index(default_ext_key) if default_ext_key in ext_keys else 0
                     sel_ext_method = st.selectbox(
-                        "Short-Profile Year Extension (365 Days)",
+                        "Full-Year Extension (365 Days)",
                         options=ext_keys,
                         index=ext_idx,
                         format_func=lambda k: EXTENSION_METHOD_OPTIONS[k],
                         disabled=not diag.extension_eligible,
                         key="comb_repair_ext_method_sel",
-                        help="Extends samples >= 7 days to a full 35,040-step year and unlocks 15-year financials.",
+                        help="Keep only your measured dates, or repeat your typical week to fill a full 365-day year (needed for multi-year financials).",
                     )
                 else:
                     sel_ext_method = "none"
                     st.caption(":material/event_available: Profile already spans a full year (>= 350 days); year extension is not required.")
-
-            # E3 Monthly-Bill Energy Calibration editor
-            if not diag.is_full_year and diag.extension_eligible and sel_ext_method == "monthly_bill_energy":
-                st.markdown("**Monthly Utility Bill Energy Targets (kWh)**")
-                if st.session_state.get("comb_e3_defaults_fp") != (raw_fp, sel_gap_method, treat_zeros, allow_long_gaps):
-                    base_defaults = compute_tiled_monthly_kwh_defaults(
-                        raw_series,
-                        LoadRepairConfig(
-                            gap_method=sel_gap_method,
-                            treat_zero_drops_as_gaps=treat_zeros,
-                            allow_long_gaps=allow_long_gaps,
-                        ),
-                    )
-                    if last_cfg is not None and last_cfg.monthly_bill_kwh:
-                        for m_i, v_i in last_cfg.monthly_bill_kwh.items():
-                            base_defaults[int(m_i)] = float(v_i)
-                    st.session_state["comb_e3_defaults_df"] = pd.DataFrame(
-                        {
-                            "MonthIdx": list(range(1, 13)),
-                            "Month": _MONTH_LABELS_SHORT,
-                            "Bill Energy (kWh)": [round(base_defaults[m], 1) for m in range(1, 13)],
-                        }
-                    )
-                    st.session_state["comb_e3_defaults_fp"] = (raw_fp, sel_gap_method, treat_zeros, allow_long_gaps)
-
-                edited_bill_df = st.data_editor(
-                    st.session_state["comb_e3_defaults_df"],
-                    hide_index=True,
-                    use_container_width=True,
-                    column_config={
-                        "MonthIdx": None,
-                        "Month": st.column_config.TextColumn("Month", disabled=True),
-                        "Bill Energy (kWh)": st.column_config.NumberColumn("Bill Energy (kWh)", min_value=0.0, step=100.0, format="%.1f"),
-                    },
-                    key="comb_repair_e3_bill_editor",
-                )
-                monthly_bill_kwh = {
-                    int(row["MonthIdx"]): float(row["Bill Energy (kWh)"] or 0.0)
-                    for _, row in edited_bill_df.iterrows()
-                }
 
         preview_cfg = LoadRepairConfig(
             gap_method=sel_gap_method,
@@ -511,7 +473,7 @@ def _render_load_quality_and_repair_fragment() -> None:
                     f"- `Gap Drift Factor = {drift_live:.2f}` "
                     f"(from largest bridged gap `{max_gap_live:.1f} days`)\n"
                     f"- `Extension Factor = {ext_live:.1f}` "
-                    f"(`1.0` = no year extension, `1.5` = weekly tiling, `0.6` = monthly bill calibration)\n"
+                    f"(`1.0` = no year extension, `1.5` = full-year extension)\n"
                     f"- **Result:** `{preview_res.synthetic_share_pct:.1f}% * {cv_live:.1f}% * {drift_live:.2f} * {ext_live:.1f} ≈ ±{err_pct:.1f}%` "
                     f"(bounded to `0.5%–45.0%`) -> **Shape/Peak Confidence: `{short_tier}`**\n"
                 )
@@ -529,14 +491,14 @@ def _render_load_quality_and_repair_fragment() -> None:
 - **Auto-Hybrid (Recommended):** Uses fast linear interpolation for micro-gaps (`<= 2 h`) and calendar stitching for medium/multi-day gaps.
 - **Long Gaps (`> 21 days`, opt-in):** Skipped by default because seasonal weather and holiday schedules can differ across months. Enabling long-gap stitching closes them mathematically via boundary calendar blending, but seasonal shifts inside the gap remain unknown.
 
-**2. Short-Profile Year Extension (`>= 7 days -> 365 days`)**
-- **Weekly Tiling (E1):** Computes the typical power per `(weekday, 15-min slot)` from all recorded days (median profile) and tiles it across the unmeasured months of the year.
-- **Monthly Bill Calibration (E3):** Starts from the tiled baseline and multiplies each extended month by `Bill_kWh / Tiled_Month_kWh` so monthly total consumption matches your utility bills exactly.
+**2. Full-Year Extension (`>= 7 days -> 365 days`)**
+- **Keep Measured Period Only (No Extension):** Simulates only your recorded dates with no synthetic months added.
+- **Extend to Full Year (Repeat Typical Week):** Computes the typical power per `(weekday, 15-min slot)` from all recorded days (median profile) and tiles it across the unmeasured months to create a complete 365-day year.
 
 **3. Annual Energy Uncertainty vs. Shape/Peak Confidence (Formulas)**
 - **Weekly Stability (`CV`):** `CV = StdDev(Weekly kWh) / Mean(Weekly kWh)`. A low CV (`< 15%`) means week-to-week electricity demand is consistent and predictable.
 - **Gap Drift Factor:** `1.0` for gaps `<= 7 d`, `1.35` for `7–21 d`, and `1.35 + 0.025 * min(120, gap_days - 21)` above `21 d`.
-- **Extension Factor:** `1.0` (no year extension), `1.5` (Weekly Tiling across unseen seasons), or `0.6` (Monthly Bill Calibration).
+- **Extension Factor:** `1.0` (no year extension) or `1.5` (Full-Year Extension repeating the typical week across unmeasured seasons).
 - **Annual Energy Uncertainty (`±%`):** `Repaired Share * Weekly CV * Gap Drift Factor * Extension Factor` (bounded between `0.5%` and `45.0%`).
 - **Why `±%` can be small while Shape/Peak Confidence is `Low — Verify`:**
   The `±%` metric applies **only to the total annual energy (`kWh`)** — because most of the year is directly measured (`0%` error), even a large uncertainty inside a 3-week gap only shifts the annual total by a few percent. **Shape/Peak Confidence** (`High`: `< 5%` synthetic & gaps `<= 7 d`; `Moderate`: `7–21 d` or `5–25%` synthetic; `Low — Verify`: gaps `> 21 d`, `> 25%` synthetic, or `>= 12%` energy uncertainty) warns that individual **15-minute peaks, holidays, or weather shifts inside a long gap** cannot be known and should be checked before battery sizing.

@@ -189,7 +189,7 @@ def _render_master_dispatch_chart_fragment(sim_res) -> None:
             fc1, fc2 = st.columns([3.5, 1.1])
             with fc1:
                 st.info(
-                    f":material/zoom_in: **Focused on Phase `{focus_ev.get('phase_id', '')}` ({focus_ev.get('type', '')}):** "
+                    f":material/zoom_in: **Focused on Event `{focus_ev.get('phase_id', '')}` ({focus_ev.get('type', '')}):** "
                     f"{focus_ev.get('start', '')} to {focus_ev.get('end', '')} | "
                     f"**{fmt_num(float(focus_ev.get('energy_kwh', 0.0)), 1)} kWh** ({fmt_num(float(focus_ev.get('duration_h', 0.0)), 2)} h)"
                 )

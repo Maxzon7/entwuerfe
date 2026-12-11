@@ -6,7 +6,6 @@ and top-level `render_subtab6_financials` fragment orchestrator.
 import pandas as pd
 import streamlit as st
 
-from ..engine.cashflow_lifecycle import compute_15y_lifecycle_projection
 from .state_and_helpers import (
     fmt_num,
     CombinedSystemConfig,
@@ -202,71 +201,6 @@ def _render_pdf_export_fragment(sim_res) -> None:
                     type="primary",
                     key="comb_btn_dl_pdf",
                 )
-
-
-@st.fragment
-def _render_sensitivity_matrix_fragment(sim_res, cur_sys: CombinedSystemConfig, cur_fin: CombinedFinancialConfig) -> None:
-    """On-demand 3x3 CAPEX vs. Electricity Price Sensitivity Matrix (NPV & Payback, <20 ms)."""
-    fk = sim_res.financial_kpis
-    if fk is None or not bool(getattr(fk, "projection_15y_available", True)):
-        return
-    curr = _get_curr_code(sim_res)
-    h_yrs = int(getattr(fk, "analysis_horizon_years", 15) or 15)
-
-    with st.expander(f":material/grid_on: 3x3 Sensitivity Matrix ({h_yrs}-Year NPV & Payback: CAPEX vs. Tariff)", expanded=False):
-        if not st.checkbox("Compute 3x3 Sensitivity Matrix", value=False, key="comb_fin_sens_matrix_chk"):
-            st.caption("Enable to evaluate CAPEX (-15% / 0% / +15%) vs. Electricity Tariff (-15% / 0% / +15%) without re-running dispatch.")
-            return
-
-        use_u = bool(getattr(cur_fin, "unified_inflation_mode", False))
-        r_tar = float(getattr(cur_fin, "general_inflation_pct_pa", 2.0)) if use_u else float(cur_fin.tariff_escalation_pct_pa)
-        r_om = float(getattr(cur_fin, "general_inflation_pct_pa", 2.0)) if use_u else float(cur_fin.om_inflation_pct_pa)
-        ext_f = float(getattr(fk, "extrapolation_factor", 1.0) or 1.0)
-        base_opex = float(fk.baseline_total_opex_eur) * ext_f
-        comb_grid = float(fk.combined_grid_total_eur) * ext_f
-        om_fuel = float(fk.system_om_and_fuel_y1_eur) * ext_f
-        exp_rev = float(fk.solar_export_revenue_eur) * ext_f
-        sol_deg = float(getattr(cur_sys, "solar_annual_deg_pct", cur_fin.system_degradation_pct_pa))
-        bat_deg = float(getattr(cur_sys, "battery_annual_deg_pct", cur_fin.system_degradation_pct_pa))
-        gen_deg = float(getattr(cur_sys, "generator_annual_deg_pct", 0.0))
-
-        scales = [0.85, 1.00, 1.15]
-        col_labels = ["Tariff -15%", "Base Tariff (0%)", "Tariff +15%"]
-        row_labels = ["CAPEX -15%", "Base CAPEX (0%)", "CAPEX +15%"]
-        rows = []
-        for c_lbl, c_s in zip(row_labels, scales):
-            row = {"Scenario": c_lbl}
-            for t_lbl, t_s in zip(col_labels, scales):
-                p = compute_15y_lifecycle_projection(
-                    total_capex=float(fk.total_capex_eur) * c_s,
-                    battery_aug_eur=float(fk.battery_augmentation_eur) * c_s,
-                    aug_yr=int(cur_fin.battery_augmentation_year),
-                    baseline_total_opex=base_opex * t_s,
-                    combined_grid_total=comb_grid * t_s,
-                    system_om_and_fuel_y1=om_fuel,
-                    solar_export_rev_y1=exp_rev * t_s,
-                    annual_savings=(base_opex * t_s) - (comb_grid * t_s + om_fuel - exp_rev * t_s),
-                    sys_energy_y1=1.0,
-                    solar_capex=float(fk.solar_capex_eur) * c_s,
-                    solar_om_annual=float(fk.solar_om_eur),
-                    solar_total_generation_kwh=0.0,
-                    enable_solar=bool(cur_sys.enable_solar),
-                    discount_rate_pct=float(cur_fin.discount_rate_pct),
-                    tariff_escalation_pct_pa=r_tar,
-                    om_inflation_pct_pa=r_om,
-                    system_degradation_pct_pa=float(cur_fin.system_degradation_pct_pa),
-                    horizon_years=h_yrs,
-                    solar_degradation_pct_pa=sol_deg,
-                    battery_degradation_pct_pa=bat_deg,
-                    generator_degradation_pct_pa=gen_deg,
-                    pv_inv_repl_eur=float(getattr(fk, "pv_inverter_replacement_eur", 0.0)) * c_s,
-                    pv_inv_repl_yr=int(getattr(cur_fin, "pv_inverter_replacement_year", 12) or 12),
-                    residual_value_eur=float(getattr(fk, "residual_value_eur", 0.0)) * c_s,
-                )
-                pb_s = f"{fmt_num(p['simple_payback_years'], 1)}y" if p["simple_payback_years"] is not None else "N/A"
-                row[t_lbl] = f"NPV {_fmt_curr(p['npv_acc'], curr, signed=True)} | PB {pb_s}"
-            rows.append(row)
-        st.dataframe(pd.DataFrame(rows), use_container_width=True, hide_index=True)
 
 
 def _render_subtab6_3_executive_overview(sim_res, cur_sys: CombinedSystemConfig, cur_fin: CombinedFinancialConfig) -> None:
@@ -584,9 +518,6 @@ def _render_subtab6_3_executive_overview(sim_res, cur_sys: CombinedSystemConfig,
 
     # Interactive Financial Chart Gallery (isolated fragment)
     _render_financial_chart_gallery_fragment(sim_res)
-
-    # On-demand 3x3 Sensitivity Matrix (isolated fragment)
-    _render_sensitivity_matrix_fragment(sim_res, cur_sys, cur_fin)
 
     # Expandable N-Year Cashflow Table (isolated fragment)
     _render_cashflow_table_expander_fragment(sim_res)

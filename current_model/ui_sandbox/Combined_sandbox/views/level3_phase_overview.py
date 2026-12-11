@@ -97,6 +97,10 @@ def _render_selectable_phase_table(
         df_table,
         use_container_width=True,
         hide_index=True,
+        column_config={
+            "Phase ID": st.column_config.TextColumn("Event ID"),
+            "Phase #": st.column_config.NumberColumn("Event #"),
+        },
         on_select="rerun",
         selection_mode="single-row",
         key=widget_key,
@@ -199,13 +203,13 @@ def render_unified_phase_overview_fragment(sim_res) -> None:
         for _tk in TAB_KEYS:
             st.session_state[f"comb_po_tbl_ver_{_tk}"] = int(st.session_state.get(f"comb_po_tbl_ver_{_tk}", 0)) + 1
 
-    with st.expander("Phase Overview & Explorer", expanded=False, icon=":material/view_timeline:"):
+    with st.expander("Event Overview & Explorer", expanded=False, icon=":material/view_timeline:"):
         st.caption(
-            "Inspect all Grid Excess, Solar, and Battery phases in one place without searching the full-year chart. "
+            "Inspect all Grid Excess, Solar, and Battery events in one place without searching the full-year chart. "
             "Select any row and click a button below to preview it here or zoom the main chart."
         )
         if not st.checkbox(
-            "Load Phase Overview & Event Tables",
+            "Load Event Overview & Tables",
             value=False,
             key="comb_po_load_explorer_chk",
         ):
@@ -222,7 +226,7 @@ def render_unified_phase_overview_fragment(sim_res) -> None:
             fc1, fc2, fc3, fc4 = st.columns([1.8, 1.4, 1.1, 0.9])
             with fc1:
                 sel_types = st.multiselect(
-                    "Phase Types",
+                    "Event Types",
                     options=avail_types,
                     default=avail_types,
                     key="comb_po_types",
@@ -284,9 +288,19 @@ def render_unified_phase_overview_fragment(sim_res) -> None:
                 st.session_state["comb_cached_phase_overview"] = (cache_key, overview)
 
         # 3. At-a-Glance Summary Table (for active date window)
-        st.markdown("##### :material/summarize: At-a-Glance Phase Summary")
+        st.markdown("##### :material/summarize: At-a-Glance Event Summary")
         summary_df = build_phase_summary_table(overview.unified_events_df, sim_res, start_ts=start_dt, end_ts=end_dt)
-        st.dataframe(summary_df, use_container_width=True, hide_index=True)
+        st.dataframe(
+            summary_df,
+            use_container_width=True,
+            hide_index=True,
+            column_config={
+                "Phase Type": st.column_config.TextColumn("Event Type"),
+                "Phases (#)": st.column_config.NumberColumn("Events (#)"),
+                "Avg Phase (kWh)": st.column_config.NumberColumn("Avg Event (kWh)"),
+                "Largest Phase (kWh)": st.column_config.NumberColumn("Largest Event (kWh)"),
+            },
+        )
 
         # 4. 4-Tab Event Explorer
         eff_types = sel_types if sel_types else avail_types
@@ -304,7 +318,7 @@ def render_unified_phase_overview_fragment(sim_res) -> None:
 
         t_all, t_exc, t_sol, t_bat = st.tabs(
             [
-                f":material/list_alt: All Phases ({len(df_unified)})",
+                f":material/list_alt: All Events ({len(df_unified)})",
                 f":material/warning: Grid Excess ({len(df_exc)})",
                 f":material/solar_power: Solar ({len(df_sol)})",
                 f":material/battery_charging_full: Battery ({len(df_bat)})",
@@ -319,26 +333,26 @@ def render_unified_phase_overview_fragment(sim_res) -> None:
         with t_all:
             tab_selections["all"] = _render_selectable_phase_table(
                 df_unified, "all", _tbl_key("all"),
-                f"All_Phases_{d0}_{d1}.csv", "comb_po_dl_all",
-                "No phases matched the selected filters.", grid_limit_kw=grid_lim,
+                f"All_Events_{d0}_{d1}.csv", "comb_po_dl_all",
+                "No events matched the selected filters.", grid_limit_kw=grid_lim,
             )
         with t_exc:
             tab_selections["excess"] = _render_selectable_phase_table(
                 df_exc, "excess", _tbl_key("excess"),
-                f"Grid_Excess_Phases_{d0}_{d1}.csv", "comb_po_dl_exc",
-                "No Grid Excess phases in this date range (Grid Limit met).", grid_limit_kw=grid_lim,
+                f"Grid_Excess_Events_{d0}_{d1}.csv", "comb_po_dl_exc",
+                "No Grid Excess events in this date range (Grid Limit met).", grid_limit_kw=grid_lim,
             )
         with t_sol:
             tab_selections["solar"] = _render_selectable_phase_table(
                 df_sol, "solar", _tbl_key("solar"),
-                f"Solar_Phases_{d0}_{d1}.csv", "comb_po_dl_sol",
-                "No Solar phases available (enable Solar or widen the date range).",
+                f"Solar_Events_{d0}_{d1}.csv", "comb_po_dl_sol",
+                "No Solar events available (enable Solar or widen the date range).",
             )
         with t_bat:
             tab_selections["battery"] = _render_selectable_phase_table(
                 df_bat, "battery", _tbl_key("battery"),
-                f"Battery_Phases_{d0}_{d1}.csv", "comb_po_dl_bat",
-                "No Battery phases available (enable Battery or widen the date range).",
+                f"Battery_Events_{d0}_{d1}.csv", "comb_po_dl_bat",
+                "No Battery events available (enable Battery or widen the date range).",
             )
 
         prev_tab_sel = dict(st.session_state.get("comb_po_prev_tab_sel") or {})
@@ -371,7 +385,7 @@ def render_unified_phase_overview_fragment(sim_res) -> None:
         st.markdown("---")
         if active_sel is not None:
             st.caption(
-                f":material/ads_click: **Selected Phase:** `{active_sel['phase_id']}` ({active_sel['type']}) | "
+                f":material/ads_click: **Selected Event:** `{active_sel['phase_id']}` ({active_sel['type']}) | "
                 f"**{active_sel['start']}** to **{active_sel['end']}** | "
                 f"**{fmt_num(active_sel['energy_kwh'], 1)} kWh** ({fmt_num(active_sel['duration_h'], 2)} h, "
                 f"Peak {fmt_num(active_sel['peak_kw'], 1)} kW)"
@@ -385,7 +399,7 @@ def render_unified_phase_overview_fragment(sim_res) -> None:
         b1, b2, b3 = st.columns([1.4, 1.4, 1.0])
         with b1:
             if st.button(
-                "Show Selected Phase in Overview",
+                "Show Selected Event in Overview",
                 icon=":material/preview:",
                 type="primary",
                 use_container_width=True,
@@ -395,7 +409,7 @@ def render_unified_phase_overview_fragment(sim_res) -> None:
                 st.session_state["comb_overview_preview_event"] = {**active_sel, "fp": cur_fp}
         with b2:
             if st.button(
-                "Zoom Main Chart to Selected Phase",
+                "Zoom Main Chart to Selected Event",
                 icon=":material/zoom_in:",
                 type="secondary",
                 use_container_width=True,
