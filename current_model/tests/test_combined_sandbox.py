@@ -2869,16 +2869,39 @@ class TestCombinedSandbox(unittest.TestCase):
         self.assertIn("comb_po_merge_pauses", code)
 
     def test_solar_phase_events_hover_labels_and_log(self):
-        """Verifies coupled & standalone Solar phase segmentation, energy conservation, chart overlays, and UI expanders."""
+        """Verifies coupled & standalone Solar phase segmentation, 15-min CSV export, energy conservation, chart overlays, and UI expanders."""
+        import ast
         from current_model.ui_sandbox.Combined_sandbox.combined_sandbox_engine import (
             CombinedSystemConfig,
             InteractionRulesConfig,
+            STANDALONE_SOLAR_15MIN_COLUMNS,
+            build_standalone_solar_15min_df,
             compute_standalone_solar_production_summary,
             extract_combined_solar_phase_events,
             extract_standalone_solar_phase_events,
             simulate_combined_system_dispatch,
             summarize_solar_window_energy,
         )
+
+        # 0. Pure-Python AST isolation check on engine/solar_phase_events.py
+        sol_ev_path = os.path.abspath(
+            os.path.join(
+                os.path.dirname(__file__),
+                "..",
+                "ui_sandbox",
+                "Combined_sandbox",
+                "engine",
+                "solar_phase_events.py",
+            )
+        )
+        with open(sol_ev_path, "r", encoding="utf-8") as f:
+            sol_ev_tree = ast.parse(f.read(), filename=sol_ev_path)
+        for node in ast.walk(sol_ev_tree):
+            if isinstance(node, ast.Import):
+                for alias in node.names:
+                    self.assertNotIn("streamlit", alias.name)
+            elif isinstance(node, ast.ImportFrom) and node.module:
+                self.assertNotIn("streamlit", node.module)
 
         # 1. Coupled Solar + Battery dispatch conservation check
         cfg = CombinedSystemConfig(
@@ -2939,6 +2962,43 @@ class TestCombinedSandbox(unittest.TestCase):
             float(prod_summary["potential_kwh"]),
             delta=max(5.0, 0.005 * float(prod_summary["potential_kwh"])),
         )
+
+        # 2b. Standalone 15-min Solar CSV DataFrame completeness, conservation & date filtering
+        df_15min_full = build_standalone_solar_15min_df(
+            timestamps=self.load_series.timestamps,
+            solar_production_kw=prod_summary["solar_production_kw"],
+            solar_potential_kw=prod_summary["solar_potential_kw"],
+            installed_kwp=float(sim_res.solar_derivation.installed_kwp),
+        )
+        self.assertEqual(len(df_15min_full), 35040)
+        self.assertEqual(list(df_15min_full.columns), STANDALONE_SOLAR_15MIN_COLUMNS)
+        self.assertTrue((df_15min_full["Solar Production AC (kW)"] == 0.0).any())
+        self.assertAlmostEqual(
+            float(df_15min_full["Solar Production AC (kWh)"].sum()),
+            float(prod_summary["production_kwh"]),
+            delta=max(5.0, 0.005 * float(prod_summary["production_kwh"])),
+        )
+        self.assertAlmostEqual(
+            float(df_15min_full["Unclipped Potential (kWh)"].sum()),
+            float(prod_summary["potential_kwh"]),
+            delta=max(5.0, 0.005 * float(prod_summary["potential_kwh"])),
+        )
+        self.assertAlmostEqual(
+            float(df_15min_full["Clipped (kWh)"].sum()),
+            float(prod_summary["clipping_loss_kwh"]),
+            delta=max(5.0, 0.005 * max(1.0, float(prod_summary["clipping_loss_kwh"]))),
+        )
+        df_15min_day = build_standalone_solar_15min_df(
+            timestamps=self.load_series.timestamps,
+            solar_production_kw=prod_summary["solar_production_kw"],
+            solar_potential_kw=prod_summary["solar_potential_kw"],
+            installed_kwp=float(sim_res.solar_derivation.installed_kwp),
+            start_ts="2025-06-01 00:00:00",
+            end_ts="2025-06-01 23:59:59",
+        )
+        self.assertEqual(len(df_15min_day), 96)
+        self.assertEqual(df_15min_day["Timestamp"].iloc[0], "2025-06-01 00:00")
+        self.assertEqual(df_15min_day["Timestamp"].iloc[-1], "2025-06-01 23:45")
 
         # 3. Deterministic sub-window summary excluding is_gap=True
         ts_w = pd.date_range("2025-06-01 00:00", periods=8, freq="15min")
@@ -3001,6 +3061,9 @@ class TestCombinedSandbox(unittest.TestCase):
         code = self._read_combined_ui_source()
         self.assertIn("Event Overview & Explorer", code)
         self.assertIn("Daily Solar Production Log (Energy per Day)", code)
+        self.assertIn("Download 15-Min Solar Data (.csv)", code)
+        self.assertIn("Solar_15min_Production_", code)
+        self.assertIn("comb_sub2_solar_15min_csv_dl", code)
 
     def test_eu_number_formatting_rollback_switch_and_capex_opex_terminology(self):
         """Verifies centralized European number formatting, 1-line rollback switch, pure-Python engine isolation, and unified CAPEX/OPEX labels."""

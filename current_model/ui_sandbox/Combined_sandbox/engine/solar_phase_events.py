@@ -44,6 +44,17 @@ STANDALONE_SOLAR_LOG_COLUMNS: List[str] = [
     "Specific Yield (kWh/kWp)",
 ]
 
+STANDALONE_SOLAR_15MIN_COLUMNS: List[str] = [
+    "Timestamp",
+    "Solar Production AC (kW)",
+    "Solar Production AC (kWh)",
+    "Unclipped Potential (kW)",
+    "Unclipped Potential (kWh)",
+    "Clipped (kW)",
+    "Clipped (kWh)",
+    "Specific Yield (kWh/kWp)",
+]
+
 
 @dataclass
 class SolarPhaseEventsResult:
@@ -368,3 +379,63 @@ def summarize_solar_window_energy(
         "peak_direct_kw": float(np.max(dir_arr)) if dir_arr.size > 0 else 0.0,
         "active_hours": float(np.sum(p_prod > 0.1) * dt),
     }
+
+
+def build_standalone_solar_15min_df(
+    timestamps: Any,
+    solar_production_kw: np.ndarray,
+    solar_potential_kw: Optional[np.ndarray] = None,
+    installed_kwp: float = 0.0,
+    start_ts: Optional[Any] = None,
+    end_ts: Optional[Any] = None,
+    step_hours: float = 0.25,
+) -> pd.DataFrame:
+    """Builds a complete 15-minute standalone Solar production DataFrame over `[start_ts, end_ts]` (including 0.0 nighttime intervals)."""
+    if timestamps is None or len(timestamps) == 0:
+        return pd.DataFrame(columns=STANDALONE_SOLAR_15MIN_COLUMNS)
+
+    ts = pd.DatetimeIndex(timestamps)
+    n = len(ts)
+    p_prod_all = np.maximum(0.0, np.asarray(solar_production_kw, dtype=float))
+    if len(p_prod_all) != n:
+        p_prod_all = np.resize(p_prod_all, n)
+    if solar_potential_kw is not None:
+        p_pot_raw = np.maximum(0.0, np.asarray(solar_potential_kw, dtype=float))
+        if len(p_pot_raw) != n:
+            p_pot_raw = np.resize(p_pot_raw, n)
+    else:
+        p_pot_raw = p_prod_all
+    p_pot_all = np.maximum(p_prod_all, p_pot_raw)
+
+    mask = np.ones(n, dtype=bool)
+    if start_ts is not None:
+        mask &= ts >= pd.Timestamp(start_ts)
+    if end_ts is not None:
+        mask &= ts <= pd.Timestamp(end_ts)
+    if not np.any(mask):
+        return pd.DataFrame(columns=STANDALONE_SOLAR_15MIN_COLUMNS)
+
+    dt = float(step_hours)
+    ts_sel = ts[mask]
+    prod_kw = p_prod_all[mask]
+    pot_kw = p_pot_all[mask]
+    clip_kw = np.maximum(0.0, pot_kw - prod_kw)
+
+    prod_kwh = prod_kw * dt
+    pot_kwh = pot_kw * dt
+    clip_kwh = clip_kw * dt
+    spec_y = (prod_kwh / float(installed_kwp)) if float(installed_kwp) > 0.0 else np.zeros_like(prod_kwh)
+
+    return pd.DataFrame(
+        {
+            "Timestamp": ts_sel.strftime("%Y-%m-%d %H:%M"),
+            "Solar Production AC (kW)": np.round(prod_kw, 2),
+            "Solar Production AC (kWh)": np.round(prod_kwh, 3),
+            "Unclipped Potential (kW)": np.round(pot_kw, 2),
+            "Unclipped Potential (kWh)": np.round(pot_kwh, 3),
+            "Clipped (kW)": np.round(clip_kw, 2),
+            "Clipped (kWh)": np.round(clip_kwh, 3),
+            "Specific Yield (kWh/kWp)": np.round(spec_y, 4),
+        },
+        columns=STANDALONE_SOLAR_15MIN_COLUMNS,
+    )
