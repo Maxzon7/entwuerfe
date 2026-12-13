@@ -12,11 +12,9 @@ import pandas as pd
 import plotly.graph_objects as go
 from plotly.subplots import make_subplots
 
-from ..combined_sandbox_engine import (
-    CombinedScenarioSnapshot,
-    normalize_scenario_list,
-)
-from .scenario_comparison_charts import (
+from ..domain.models import CombinedScenarioSnapshot
+from ..scenarios.snapshots import normalize_scenario_list
+from .scenario_common import (
     BASELINE_LINE_COLOR,
     _short_slot_label,
     _palette_style,

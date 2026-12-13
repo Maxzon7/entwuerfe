@@ -576,7 +576,7 @@ class TestCombinedSandbox(unittest.TestCase):
 
     @staticmethod
     def _read_combined_ui_source() -> str:
-        """Returns concatenated source of app.py and all views/*.py modules for UI contract tests."""
+        """Returns concatenated source of app.py and UI/state modules for UI contract tests."""
         sandbox_dir = os.path.abspath(
             os.path.join(os.path.dirname(__file__), "..", "ui_sandbox", "Combined_sandbox")
         )
@@ -584,12 +584,15 @@ class TestCombinedSandbox(unittest.TestCase):
         app_path = os.path.join(sandbox_dir, "app.py")
         with open(app_path, "r", encoding="utf-8") as f:
             parts.append(f.read())
-        views_dir = os.path.join(sandbox_dir, "views")
-        if os.path.isdir(views_dir):
-            for fn in sorted(os.listdir(views_dir)):
-                if fn.endswith(".py"):
-                    with open(os.path.join(views_dir, fn), "r", encoding="utf-8") as f:
-                        parts.append(f.read())
+        for sub_dir in ("state", "ui", "views"):
+            target_dir = os.path.join(sandbox_dir, sub_dir)
+            if os.path.isdir(target_dir):
+                for root, dirs, files in os.walk(target_dir):
+                    dirs.sort()
+                    for fn in sorted(files):
+                        if fn.endswith(".py"):
+                            with open(os.path.join(root, fn), "r", encoding="utf-8") as f:
+                                parts.append(f.read())
         return "\n".join(parts)
 
     def test_all_subtab_forms_encapsulated(self):
@@ -1661,11 +1664,14 @@ class TestCombinedSandbox(unittest.TestCase):
         self.assertIn("Battery Repowering Basis", ws1_text)
 
         # 4. UI Sub-Tab 6.2 structural contracts & dynamic currency (zero hardcoded EUR in Sub-Tab 6.2)
-        hw_path = os.path.abspath(
-            os.path.join(os.path.dirname(__file__), "..", "ui_sandbox", "Combined_sandbox", "views", "subtab6_hardware_costs.py")
+        hw_dir = os.path.abspath(
+            os.path.join(os.path.dirname(__file__), "..", "ui_sandbox", "Combined_sandbox", "ui", "tabs", "financials")
         )
-        with open(hw_path, "r", encoding="utf-8") as f:
-            hw_src = f.read()
+        hw_parts = []
+        for fn in ("hardware_costs.py", "hardware_costs_sections.py", "component_economics.py"):
+            with open(os.path.join(hw_dir, fn), "r", encoding="utf-8") as f:
+                hw_parts.append(f.read())
+        hw_src = "\n".join(hw_parts)
         self.assertIn("Technical Profile:", hw_src)
         self.assertIn("Lump-Sum CAPEX Override", hw_src)
         self.assertIn("Plan Cell Repowering", hw_src)
@@ -1695,7 +1701,7 @@ class TestCombinedSandbox(unittest.TestCase):
         self.assertIsNotNone(sim_zero.financial_kpis)
 
         sub1_path = os.path.abspath(
-            os.path.join(os.path.dirname(__file__), "..", "ui_sandbox", "Combined_sandbox", "views", "subtab1_consumption.py")
+            os.path.join(os.path.dirname(__file__), "..", "ui_sandbox", "Combined_sandbox", "ui", "tabs", "consumption", "view.py")
         )
         with open(sub1_path, "r", encoding="utf-8") as f:
             sub1_src = f.read()
@@ -1907,11 +1913,15 @@ class TestCombinedSandbox(unittest.TestCase):
         self.assertNotIn("TMY", lbl_2025)
         self.assertIn("TMY", lbl_tmy)
 
-        sub2_path = os.path.abspath(
-            os.path.join(os.path.dirname(__file__), "..", "ui_sandbox", "Combined_sandbox", "views", "subtab2_solar.py")
+        sub2_dir = os.path.abspath(
+            os.path.join(os.path.dirname(__file__), "..", "ui_sandbox", "Combined_sandbox", "ui", "tabs", "solar")
         )
-        with open(sub2_path, "r", encoding="utf-8") as f:
-            sub2_src = f.read()
+        sub2_parts = []
+        for fn in sorted(os.listdir(sub2_dir)):
+            if fn.endswith(".py"):
+                with open(os.path.join(sub2_dir, fn), "r", encoding="utf-8") as f:
+                    sub2_parts.append(f.read())
+        sub2_src = "\n".join(sub2_parts)
         self.assertIn("Weather Data Source", sub2_src)
         self.assertIn("Specific Year (Solar Data)", sub2_src)
         self.assertIn("Typical Year (PVGIS TMY)", sub2_src)
@@ -1922,14 +1932,18 @@ class TestCombinedSandbox(unittest.TestCase):
 
     def test_battery_quick_size_clears_05c_lock_and_clear_table(self):
         """Verifies _apply_bess_quick_size clears 0.5 C lock, Block 1 summary table renders, and Rule 2 banner skips Reserve % for peak_shaving_only."""
-        sub3_path = os.path.abspath(
-            os.path.join(os.path.dirname(__file__), "..", "ui_sandbox", "Combined_sandbox", "views", "subtab3_battery.py")
+        sub3_dir = os.path.abspath(
+            os.path.join(os.path.dirname(__file__), "..", "ui_sandbox", "Combined_sandbox", "ui", "tabs", "battery")
         )
         helpers_path = os.path.abspath(
-            os.path.join(os.path.dirname(__file__), "..", "ui_sandbox", "Combined_sandbox", "views", "state_and_helpers.py")
+            os.path.join(os.path.dirname(__file__), "..", "ui_sandbox", "Combined_sandbox", "state", "quick_actions.py")
         )
-        with open(sub3_path, "r", encoding="utf-8") as f:
-            sub3_src = f.read()
+        sub3_parts = []
+        for fn in sorted(os.listdir(sub3_dir)):
+            if fn.endswith(".py"):
+                with open(os.path.join(sub3_dir, fn), "r", encoding="utf-8") as f:
+                    sub3_parts.append(f.read())
+        sub3_src = "\n".join(sub3_parts)
         with open(helpers_path, "r", encoding="utf-8") as f:
             helpers_src = f.read()
 
@@ -2020,7 +2034,7 @@ class TestCombinedSandbox(unittest.TestCase):
         self.assertNotEqual(master_traces["Solar Production (kW)"].line.color, master_traces["Solar Total Potential (kW)"].line.color)
 
         sub2_path = os.path.abspath(
-            os.path.join(os.path.dirname(__file__), "..", "ui_sandbox", "Combined_sandbox", "views", "subtab2_solar.py")
+            os.path.join(os.path.dirname(__file__), "..", "ui_sandbox", "Combined_sandbox", "ui", "tabs", "solar", "summary_and_help.py")
         )
         with open(sub2_path, "r", encoding="utf-8") as f:
             sub2_src = f.read()
@@ -2211,7 +2225,7 @@ class TestCombinedSandbox(unittest.TestCase):
         self.assertEqual(len(normalize_scenario_list(snap_a, snap_b, scenarios=[snap_a, snap_b, snap_c])), 3)
 
         with mock.patch(
-            "current_model.ui_sandbox.Combined_sandbox.engine.dispatch_simulation.simulate_combined_system_dispatch",
+            "current_model.ui_sandbox.Combined_sandbox.simulation.dispatch.orchestrator.simulate_combined_system_dispatch",
             side_effect=AssertionError("Dispatch simulation must not be called during comparison rendering!"),
         ):
             t0 = time.perf_counter()
@@ -2565,7 +2579,7 @@ class TestCombinedSandbox(unittest.TestCase):
         )
         dummy_unit = np.full(len(self.load_kw), 0.15, dtype=float)
         with mock.patch(
-            "current_model.ui_sandbox.Combined_sandbox.engine.solar_and_sizing.get_unit_solar_generation_profile",
+            "current_model.ui_sandbox.Combined_sandbox.simulation.battery.sizing.get_unit_solar_generation_profile",
             return_value=(dummy_unit, 1100.0, "PVGIS TMY"),
         ) as m_bess_wx:
             compute_dual_battery_sizing(self.load_kw, tmy_cfg, InteractionRulesConfig())
@@ -2573,7 +2587,7 @@ class TestCombinedSandbox(unittest.TestCase):
             self.assertEqual(m_bess_wx.call_args.kwargs.get("weather_mode"), "TMY")
 
         with mock.patch(
-            "current_model.ui_sandbox.Combined_sandbox.engine.utilization_and_tables.get_unit_solar_generation_profile",
+            "current_model.ui_sandbox.Combined_sandbox.simulation.analysis.mix_sizing.get_unit_solar_generation_profile",
             return_value=(dummy_unit, 1100.0, "PVGIS TMY"),
         ) as m_mix_wx:
             compute_coordinated_mix_sizing(

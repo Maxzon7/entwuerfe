@@ -1,12 +1,9 @@
 """
-Modular DRACBV Executive Feasibility Study PDF Report Package
-(`ui_sandbox/Combined_sandbox/pdf_report/`).
+Backward-compatibility shim for `ui_sandbox/Combined_sandbox/pdf_report/`.
+Canonical implementation lives in `ui_sandbox/Combined_sandbox/export/pdf/`.
 """
 
-from .report_builder import (
-    PdfReportOptions,
-    build_combined_system_pdf_bytes,
-)
+from ..export.pdf import PdfReportOptions, build_combined_system_pdf_bytes
 
 __all__ = [
     "PdfReportOptions",

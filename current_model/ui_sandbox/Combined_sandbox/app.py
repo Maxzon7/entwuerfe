@@ -7,10 +7,10 @@ Standalone Execution:
     python -m streamlit run "ui_sandbox/Combined_sandbox/app.py"
 
 3-Level Modular Architecture ("Clean Screen Policy"):
-  - Level 1 (Top — System Overview Bar): `views/level1_overview_bar.py`
-  - Level 2 (Middle — 6 Modular Sub-Tabs): `views/subtab1_consumption.py` through
-    `views/subtab6_financials_overview.py`
-  - Level 3 (Bottom — Permanent Master Output): `views/level3_master_output.py`
+  - Level 1 (Top — System Overview Bar): `ui/layout/overview_bar.py`
+  - Level 2 (Middle — 7 Modular Sub-Tabs): `ui/tabs/consumption/` through
+    `ui/tabs/scenario_comparison/`
+  - Level 3 (Bottom — Permanent Master Output): `ui/layout/master_output.py`
 ========================================================================================
 """
 
@@ -22,30 +22,51 @@ _CURRENT_DIR = os.path.abspath(os.path.dirname(__file__))
 _UI_SANDBOX_DIR = os.path.abspath(os.path.join(_CURRENT_DIR, ".."))
 _PROJECT_ROOT = os.path.abspath(os.path.join(_UI_SANDBOX_DIR, ".."))
 _WORKSPACE_DIR = os.path.abspath(os.path.join(_PROJECT_ROOT, ".."))
-for _p in (_WORKSPACE_DIR, _PROJECT_ROOT, _UI_SANDBOX_DIR):
-    if _p not in sys.path:
-        sys.path.insert(0, _p)
 
-_stale_views = sys.modules.get("ui_sandbox.Combined_sandbox.views") or sys.modules.get(
-    "current_model.ui_sandbox.Combined_sandbox.views"
+# Prevent Combined_sandbox/ui/ from shadowing root `ui/` when Streamlit puts `_CURRENT_DIR` at sys.path[0].
+_norm_cur = os.path.normcase(_CURRENT_DIR)
+_priority_paths = (_PROJECT_ROOT, _WORKSPACE_DIR, _UI_SANDBOX_DIR)
+_priority_norms = {os.path.normcase(p) for p in _priority_paths}
+_cleaned_sys_path = [
+    p for p in sys.path
+    if os.path.normcase(os.path.abspath(p or ".")) not in (_norm_cur, *_priority_norms)
+]
+sys.path[:] = list(_priority_paths) + _cleaned_sys_path
+
+_loaded_ui = sys.modules.get("ui")
+if _loaded_ui is not None:
+    _ui_loc = os.path.normcase(os.path.abspath(
+        getattr(_loaded_ui, "__file__", "")
+        or next(iter(getattr(_loaded_ui, "__path__", [])), "")
+        or ""
+    ))
+    if _ui_loc.startswith(_norm_cur):
+        for _mod_name in [m for m in list(sys.modules.keys()) if m == "ui" or m.startswith("ui.")]:
+            del sys.modules[_mod_name]
+
+_stale_ui = sys.modules.get("ui_sandbox.Combined_sandbox.ui") or sys.modules.get(
+    "current_model.ui_sandbox.Combined_sandbox.ui"
 )
-if _stale_views is not None and not hasattr(_stale_views, "render_scenario_persistence_header"):
+if _stale_ui is not None and not hasattr(_stale_ui, "render_subtab7_scenario_comparison"):
     for _mod_name in [m for m in list(sys.modules.keys()) if "Combined_sandbox" in m]:
         del sys.modules[_mod_name]
 
 try:
-    from ui_sandbox.Combined_sandbox.views import (
-        apply_custom_styles,
-        CombinedSystemConfig,
-        InteractionRulesConfig,
-        simulate_combined_system_dispatch,
-        _init_session_defaults,
-        _get_active_load_series,
+    from ui.common.styles import apply_custom_styles
+    from ui_sandbox.Combined_sandbox.domain.models import CombinedSystemConfig, InteractionRulesConfig
+    from ui_sandbox.Combined_sandbox.simulation.dispatch import simulate_combined_system_dispatch
+    from ui_sandbox.Combined_sandbox.state import (
         _extract_active_simulation_arrays,
+        _get_active_load_series,
+        _init_session_defaults,
         _load_fingerprint,
         _physical_sys_tuple,
         _rules_tuple,
+    )
+    from ui_sandbox.Combined_sandbox.ui import (
         render_level1_overview_bar,
+        render_level3_permanent_master_output,
+        render_scenario_persistence_header,
         render_subtab1_consumption,
         render_subtab2_solar,
         render_subtab3_battery,
@@ -53,24 +74,25 @@ try:
         render_subtab5_interaction_rules,
         render_subtab6_financials,
         render_subtab7_scenario_comparison,
-        render_level3_permanent_master_output,
-        render_scenario_persistence_header,
     )
 except ModuleNotFoundError as _exc:
-    if not (_exc.name or "").startswith("ui_sandbox"):
+    if not (_exc.name or "").startswith(("ui_sandbox", "ui")):
         raise
-    from current_model.ui_sandbox.Combined_sandbox.views import (
-        apply_custom_styles,
-        CombinedSystemConfig,
-        InteractionRulesConfig,
-        simulate_combined_system_dispatch,
-        _init_session_defaults,
-        _get_active_load_series,
+    from current_model.ui.common.styles import apply_custom_styles
+    from current_model.ui_sandbox.Combined_sandbox.domain.models import CombinedSystemConfig, InteractionRulesConfig
+    from current_model.ui_sandbox.Combined_sandbox.simulation.dispatch import simulate_combined_system_dispatch
+    from current_model.ui_sandbox.Combined_sandbox.state import (
         _extract_active_simulation_arrays,
+        _get_active_load_series,
+        _init_session_defaults,
         _load_fingerprint,
         _physical_sys_tuple,
         _rules_tuple,
+    )
+    from current_model.ui_sandbox.Combined_sandbox.ui import (
         render_level1_overview_bar,
+        render_level3_permanent_master_output,
+        render_scenario_persistence_header,
         render_subtab1_consumption,
         render_subtab2_solar,
         render_subtab3_battery,
@@ -78,8 +100,6 @@ except ModuleNotFoundError as _exc:
         render_subtab5_interaction_rules,
         render_subtab6_financials,
         render_subtab7_scenario_comparison,
-        render_level3_permanent_master_output,
-        render_scenario_persistence_header,
     )
 
 
