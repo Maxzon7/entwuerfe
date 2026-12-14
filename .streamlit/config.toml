@@ -6,3 +6,6 @@ gatherUsageStats = false
 
 [client]
 showErrorDetails = "full"
+
+[theme]
+primaryColor = "#7a9f48"
