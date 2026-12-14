@@ -22,12 +22,46 @@ def apply_custom_styles() -> None:
         <link rel="stylesheet" href="https://cdn.jsdelivr.net/gh/lipis/flag-icons@7.2.3/css/flag-icons.min.css">
 
         <style>
+        /* Minimal DRAC Theme Accents (#7a9f48 / #5d7c34) */
+        :root {
+            --drac-green: #7a9f48;
+            --drac-green-dark: #5d7c34;
+            --drac-green-soft: rgba(122, 159, 72, 0.14);
+        }
+
+        .stApp [data-testid="stHeader"] {
+            border-bottom: 1px solid rgba(122, 159, 72, 0.25);
+        }
+
+        .stTabs [data-baseweb="tab-list"] button[aria-selected="true"] {
+            color: #9ec46a;
+            border-bottom-color: #7a9f48;
+        }
+
+        .stTabs [data-baseweb="tab-highlight"] {
+            background-color: #7a9f48;
+        }
+
+        .stButton > button[kind="primary"],
+        .stDownloadButton > button[kind="primary"] {
+            background-color: #7a9f48;
+            border-color: #7a9f48;
+            color: #ffffff;
+        }
+
+        .stButton > button[kind="primary"]:hover,
+        .stDownloadButton > button[kind="primary"]:hover {
+            background-color: #5d7c34;
+            border-color: #5d7c34;
+            color: #ffffff;
+        }
+
         /* Card Containers */
         .sandbox-card {
             background-color: #1a1f2c;
             border-radius: 10px;
             padding: 16px 20px;
-            border-left: 5px solid #38bdf8;
+            border-left: 5px solid #7a9f48;
             box-shadow: 0 4px 10px rgba(0,0,0,0.3);
             margin-bottom: 12px;
         }

@@ -87,7 +87,7 @@ except ModuleNotFoundError as _exc:
 
 def main() -> None:
     st.set_page_config(
-        page_title="DRACBV Energy Simulator (Stable)",
+        page_title="DRAC Energy Simulator v1.0",
         layout="wide",
         initial_sidebar_state="collapsed",
     )

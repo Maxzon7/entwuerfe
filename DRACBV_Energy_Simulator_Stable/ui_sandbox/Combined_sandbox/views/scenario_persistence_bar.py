@@ -260,21 +260,40 @@ def _ensure_sim_res_for_bundle(
     return sim_res
 
 
+APP_DISPLAY_NAME = "DRAC Energy Simulator"
+APP_RELEASE_VERSION = "1.0"
+WHATS_NEW_RELEASES = [
+    (
+        "1.0",
+        "Initial DRAC Energy Simulator Release",
+        [
+            "Coupled 15-minute simulation for Grid, Solar PV, Battery Storage (BESS), and Peaking Generator.",
+            "Consumption data quality diagnostics, gap repair, and 365-day profile extension.",
+            "4-Pillar electricity billing (DSO, Supplier, Metering, Levies) and 5-30 year lifecycle TCO.",
+            "Instant .dracscen scenario persistence, side-by-side Scenario Comparison, Excel (.xlsx) export, and DRACBV A4 PDF feasibility reports.",
+        ],
+    ),
+]
+
+
 def render_scenario_persistence_header(
     load_series: LoadSeries2025,
     load_label: str,
 ) -> None:
     """
-    Renders the Clean-Screen top header row with the title on the left and a
-    `Save / Load Scenario` popover on the right supporting instant `.dracscen`
-    upload/download and 1-click local/server Scenario Library access.
+    Renders the Clean-Screen top header row with the title, Version 1.0, and a
+    `Save / Load Scenario` popover on the right, followed by a collapsible
+    `What's New` release-notes expander.
     """
     active_name = st.session_state.get("comb_active_scenario_name")
 
     hdr_left, hdr_right = st.columns([3.2, 1.3], vertical_alignment="center")
     with hdr_left:
-        st.markdown("### :material/hub: Combined System")
-        cap_parts = ["Grid + Solar + Battery + Generator"]
+        st.markdown(f"### :material/bolt: {APP_DISPLAY_NAME}")
+        cap_parts = [
+            f"**Version {APP_RELEASE_VERSION}**",
+            "Grid + Solar + Battery + Generator",
+        ]
         if active_name:
             cap_parts.append(f":material/bookmark_added: **Active Scenario:** {active_name}")
         st.caption(" | ".join(cap_parts))
@@ -464,3 +483,9 @@ def render_scenario_persistence_header(
                         saved_fname = save_bundle_to_library(bytes(prepared_bytes), scen_name_input)
                         st.session_state["comb_active_scenario_name"] = scen_name_input.strip() or saved_fname
                         st.success(f"Saved `{saved_fname}` to library.")
+
+    with st.expander(f":material/new_releases: What's New (Version {APP_RELEASE_VERSION})", expanded=False):
+        for rel_ver, rel_summary, rel_items in WHATS_NEW_RELEASES:
+            st.markdown(f"**Version {rel_ver}** — {rel_summary}")
+            for item in rel_items:
+                st.markdown(f"- {item}")

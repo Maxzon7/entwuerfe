@@ -50,7 +50,7 @@ DRACBV_Energy_Simulator_Stable/
 ├── _bootstrap.py                               # Path & `current_model` package alias isolation
 ├── __init__.py                                 # Package marker
 ├── .gitignore                                  # Repository ignore rules (.venv, __pycache__, caches)
-├── .streamlit/config.toml                      # Streamlit runtime defaults
+├── .streamlit/config.toml                      # Streamlit runtime & minimal DRAC theme (`#7a9f48`)
 ├── RELEASE_INFO.json                           # Build metadata (engine_version, timestamp, port)
 ├── Start_DRACBV_Energy_Simulator.bat           # Windows 1-click launcher (Port 8501)
 ├── requirements.txt                            # Exact Python dependencies
@@ -107,7 +107,7 @@ DRACBV_Energy_Simulator_Stable/
 │   │   ├── views/                              # 3-Level Streamlit UI panels & `@st.fragment` blocks
 │   │   │   ├── __init__.py
 │   │   │   ├── state_and_helpers.py            # Session state schema, cache keys & widget sync
-│   │   │   ├── scenario_persistence_bar.py     # Top-header `.dracscen` Save / Load Scenario UI
+│   │   │   ├── scenario_persistence_bar.py     # Top-header DRAC Energy Simulator (v1.0), What's New & .dracscen Save/Load
 │   │   │   ├── level1_overview_bar.py          # Top bar: Grid Limit (kW), Peak Load & switches
 │   │   │   ├── subtab1_consumption.py          # 1-Click scenarios, CSV/Synthetic load & gap repair
 │   │   │   ├── subtab2_solar.py                # GPS search, Folium map, PV sizing & Solar Production
@@ -155,7 +155,7 @@ DRACBV_Energy_Simulator_Stable/
 ├── ui/common/                                  # Pruned Streamlit KPI cards, gap helpers & CSS
 │   ├── cards.py
 │   ├── session_utils.py
-│   └── styles.py
+│   └── styles.py                               # Minimal DRAC green (`#7a9f48`) theme & dark-mode card CSS
 │
 ├── sample_data/market_prices/                  # EPEX Spot NL 2025 dataset (for Dynamic Spot mode)
 └── tests/
