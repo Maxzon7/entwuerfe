@@ -1,7 +1,8 @@
-# Core UI & Numerical Stack (aligned with ui_sandbox/Combined_sandbox/requirements.txt)
+# Core UI & Numerical Stack (Python 3.11 / Streamlit Cloud compatible)
 streamlit>=1.46.0,<2.0.0
-pandas>=2.0.0,<3.0.0
-numpy>=1.24.0,<2.0.0
+pandas>=2.2.0,<3.0.0
+numpy>=1.26.0,<2.0.0
+pyarrow>=17.0.0,<19.0.0
 plotly>=5.18.0,<6.0.0
 
 # Geographic Solar Location Search & Interactive Maps

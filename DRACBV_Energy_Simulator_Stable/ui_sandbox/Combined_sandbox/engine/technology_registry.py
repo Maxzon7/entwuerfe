@@ -188,14 +188,15 @@ def build_solar_technology_comparison_df() -> pd.DataFrame:
             continue
         rows.append(
             {
-                "Panel Type": spec.display_name,
+                "Panel Type": str(spec.display_name),
                 "Panel Power (Wp)": f"{spec.panel_wp:.0f} Wp",
                 "Temp. Coeff (%/°C)": f"{spec.temp_coeff_pct_c:+.2f}%/°C",
                 "Annual Aging (%/yr)": f"{spec.annual_deg_pct:.2f}%/yr",
                 "Ref. Lifespan": f"{spec.lifespan_years} yrs",
             }
         )
-    return pd.DataFrame(rows)
+    df = pd.DataFrame(rows)
+    return df.astype(str) if not df.empty else df
 
 
 def build_battery_technology_comparison_df() -> pd.DataFrame:
@@ -207,11 +208,12 @@ def build_battery_technology_comparison_df() -> pd.DataFrame:
         dod = max(0.0, spec.max_soc_pct - spec.min_soc_pct)
         rows.append(
             {
-                "Battery Type": spec.display_name,
+                "Battery Type": str(spec.display_name),
                 "RTE (%)": f"{spec.round_trip_efficiency_pct:.0f}%",
                 "SoC Window": f"{spec.min_soc_pct:.0f}%–{spec.max_soc_pct:.0f}% ({dod:.0f}% DoD)",
                 "Rec. C-Rate": f"{spec.recommended_c_rate:.2f} C",
                 "Ref. Lifespan": f"{spec.lifespan_years} yrs",
             }
         )
-    return pd.DataFrame(rows)
+    df = pd.DataFrame(rows)
+    return df.astype(str) if not df.empty else df
